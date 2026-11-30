@@ -148,22 +148,29 @@ class Service:
         default_path = Path.home() / ".local/state/dossier/state.json"
         self.store = DurableState(os.environ.get("DOSSIER_STATE_PATH", default_path))
         self.state, self.clock, recovered = self.store.load()
+        self.observed_clock = None
         if recovered:
             self.persist()
         self.workers = ThreadPoolExecutor(max_workers=64, thread_name_prefix="dossier")
 
     def persist(self):
-        self.store.save(self.state, self.clock)
+        # A wall-clock observation becomes a held instant only after restart.
+        self.store.save(self.state, self.clock or self.observed_clock)
 
     def replace(self, state, clock):
-        self.store.save(state, clock)
+        self.store.save(state, clock or self.observed_clock)
         self.state = state
         self.clock = clock
+        if clock is not None:
+            self.observed_clock = None
 
-    def now(self):
+    def now(self, *, observe=False):
         if self.clock is not None:
             return self.clock
-        return Instant.parse(datetime.now(timezone.utc).isoformat())
+        instant = Instant.parse(datetime.now(timezone.utc).isoformat())
+        if observe:
+            self.observed_clock = instant
+        return instant
 
     def authenticate(self):
         match = BEARER.fullmatch(request.headers.get("Authorization", ""))
@@ -380,7 +387,7 @@ def create_dossier():
         dossier = service.state.dossiers.get(domain)
         start = dossier is None
         if start:
-            dossier = Dossier(new_id("d_"), domain, build=Build(service.now().text))
+            dossier = Dossier(new_id("d_"), domain, build=Build(service.now(observe=True).text))
             service.state.dossiers[domain] = dossier
 
         response = dossier.build_response()
@@ -411,11 +418,15 @@ def dossier_values(domain):
             true_at = check_date(request.args.get("true_at"))
         except ValueError:
             raise invalid("true_at must be a valid YYYY-MM-DD date.") from None
-        instant = as_of_parameter() or service.now()
+        requested_as_of = as_of_parameter()
+        instant = requested_as_of or service.now()
         dossier = find_dossier(domain)
         values = dossier.timeline.values(instant, true_at)
         if values is None:
             raise not_found()
+        if requested_as_of is None and service.clock is None:
+            service.observed_clock = instant
+            service.persist()
         return jsonify(domain=dossier.domain, true_at=true_at, as_of=instant.text, fields=values)
 
 
@@ -457,7 +468,7 @@ def refresh_dossier(domain):
         dossier = find_dossier(domain)
         start = dossier.build is None
         if start:
-            dossier.build = Build(service.now().text)
+            dossier.build = Build(service.now(observe=True).text)
         response = dossier.build_response()
         service.state.replays[scope] = {}, response
         service.persist()
