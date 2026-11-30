@@ -14,7 +14,7 @@ from starlette.routing import Route
 
 from research import Build, Research
 from state import (
-    ApiError, Dossier, DossierField, EMAIL, Receipt, Snapshot, Store, Runtime,
+    ApiError, BuildEvidence, Dossier, DossierField, EMAIL, Receipt, Snapshot, Store, Runtime,
     check_credentials, clock_time, digest, invalid, malformed, new_id, normalize_domain,
     password_digest, prepare_user, string, timestamp, unauthenticated,
 )
@@ -193,6 +193,7 @@ async def finish_build(runtime, research, build, dossier):
             for name, field in build.evidence.fields().items()
         }
         changes["researched_at"] = build.started_at
+        changes["evidence"] = BuildEvidence.capture(build.evidence)
     runtime.store.dossiers[build.domain] = dossier.model_copy(update=changes)
     del runtime.jobs[build.domain]
 
@@ -263,7 +264,8 @@ async def get_dossier(request):
     runtime = request.app.state.runtime
     authenticate(request, runtime)
     dossier = find_dossier(request, runtime)
-    return json_response({**dossier.model_dump(mode="json"), **dossier_state(runtime, dossier)})
+    return json_response({**dossier.model_dump(mode="json", exclude={"evidence"}),
+                          **dossier_state(runtime, dossier)})
 
 
 def decimal_parameter(request, name, default, maximum=None):

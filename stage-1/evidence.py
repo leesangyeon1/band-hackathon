@@ -74,6 +74,8 @@ class Source(NamedTuple):
     url: str
     text: str
     provider: str = "nimble"
+    title: str | None = None
+    operation: str = "search"
 
 
 def unknown_fields():
@@ -94,12 +96,17 @@ def split_sentences(line):
         yield remainder
 
 
-def prose_sentences(text):
+def split_page(text):
     lines = text.splitlines()
     if lines and HEADER_LINE.fullmatch(lines[0]):
         first_blank = next((i for i, line in enumerate(lines) if not line.strip()), len(lines))
-        lines = lines[first_blank + 1:]
-    for line in lines:
+        return lines[:first_blank], lines[first_blank + 1:]
+    return [], lines
+
+
+def prose_sentences(text):
+    _, prose = split_page(text)
+    for line in prose:
         yield from split_sentences(" ".join(line.split()))
 
 
@@ -174,6 +181,8 @@ class Evidence:
     def __init__(self, domain):
         self.domain = domain
         self.candidates = {field: defaultdict(list) for field in FIELDS}
+        self.pages = set()
+        self.claims = set()
 
     def cite(self, field, value, url, excerpt, provider):
         citation = {"url": url, "excerpt": excerpt, "provider": provider}
@@ -182,8 +191,9 @@ class Evidence:
             citations.append(citation)
 
     def add_page(self, source):
-        if not source.url:
+        if not source.url or source in self.pages:
             return
+        self.pages.add(source)
         for sentence in prose_sentences(source.text):
             for field, value in supported_values(self.domain, sentence).items():
                 self.cite(field, value, source.url, sentence, source.provider)
@@ -194,6 +204,9 @@ class Evidence:
         if (source.url and field in supported and type(supported[field]) is type(value)
                 and supported[field] == value):
             self.cite(field, value, source.url, excerpt, source.provider)
+            self.claims.add((field, value, source))
+            return True
+        return False
 
     def fields(self):
         fields = unknown_fields()

@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from evidence import FIELDS, supported_values, unknown_fields
+from evidence import Evidence, FIELDS, Source, split_page, supported_values, unknown_fields
 
 
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -25,6 +25,9 @@ OpaqueId = Annotated[str, StringConstraints(min_length=1, max_length=64)]
 Digest = Annotated[str, StringConstraints(pattern=HEX_DIGEST)]
 Salt = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
 BuildState = Literal["failed", "ready", "building"]
+Provider = Literal["nimble", "tavily"]
+PageKind = Literal["own", "filing", "news", "aggregator"]
+SourceUrl = Annotated[str, StringConstraints(min_length=1)]
 
 
 class ApiError(Exception):
@@ -125,9 +128,93 @@ class User(Data):
 
 
 class Citation(Data):
-    url: Annotated[str, StringConstraints(min_length=1)]
+    url: SourceUrl
     excerpt: Annotated[str, StringConstraints(min_length=1, max_length=500)]
-    provider: Literal["nimble", "tavily"]
+    provider: Provider
+
+
+def page_metadata(text):
+    header, _ = split_page(text)
+    lines = (line.split(": ", 1) for line in header)
+    values = {entry[0]: entry[1].strip() for entry in lines if len(entry) == 2}
+    kind = values.get("Kind")
+    if kind not in ("own", "filing", "news", "aggregator"):
+        kind = None
+    published_at = values.get("Published")
+    if published_at is not None:
+        try:
+            timestamp(published_at)
+        except ValueError:
+            published_at = None
+    return kind, published_at
+
+
+class ServedPage(Data):
+    url: SourceUrl
+    provider: Provider
+    operation: Literal["search", "extract"]
+    title: str | None
+    text: str
+    kind: PageKind | None
+    published_at: str | None
+
+    @model_validator(mode="after")
+    def metadata_matches_text(self):
+        if page_metadata(self.text) != (self.kind, self.published_at):
+            raise ValueError("Page metadata does not match the served header")
+        return self
+
+    def source(self):
+        return Source(self.url, self.text, self.provider, self.title, self.operation)
+
+
+class ResearchClaim(Data):
+    field: Literal["legal_name", "hq_city", "ceo", "founded_year", "headcount_range", "funding_total"]
+    value: str | int
+    url: SourceUrl
+    excerpt: str
+    provider: Literal["nimble"]
+    title: str | None
+
+    def source(self):
+        return Source(self.url, self.excerpt, self.provider, self.title)
+
+
+class BuildEvidence(Data):
+    pages: list[ServedPage]
+    research_claims: list[ResearchClaim]
+
+    @classmethod
+    def capture(cls, evidence):
+        pages = []
+        for source in sorted(evidence.pages, key=source_order):
+            kind, published_at = page_metadata(source.text)
+            pages.append(ServedPage(
+                url=source.url, provider=source.provider, operation=source.operation,
+                title=source.title, text=source.text, kind=kind, published_at=published_at,
+            ))
+        claims = [
+            ResearchClaim(field=field, value=value, url=source.url, excerpt=source.text,
+                          provider=source.provider, title=source.title)
+            for field, value, source in sorted(
+                evidence.claims, key=lambda claim: (claim[0], *source_order(claim[2]))
+            )
+        ]
+        return cls(pages=pages, research_claims=claims)
+
+    def verify_fields(self, domain, fields):
+        evidence = Evidence(domain)
+        for page in self.pages:
+            evidence.add_page(page.source())
+        for claim in self.research_claims:
+            if not evidence.add_claim(claim.field, claim.value, claim.source()):
+                raise ValueError("Unsupported research claim")
+        if evidence.fields() != {name: field.model_dump() for name, field in fields.items()}:
+            raise ValueError("Dossier fields do not match the saved build evidence")
+
+
+def source_order(source):
+    return source.url, source.provider, source.operation, source.text, source.title or ""
 
 
 class DossierField(Data):
@@ -147,6 +234,8 @@ class Dossier(Data):
             name: DossierField.model_validate(value) for name, value in unknown_fields().items()
         }
     )
+    # Legacy dossiers carry no last-ready evidence record.
+    evidence: BuildEvidence | None = Field(default=None, exclude_if=lambda evidence: evidence is None)
 
     def summary(self, state=None):
         return {"dossier_id": self.dossier_id, "domain": self.domain, "state": state or self.state}
@@ -198,7 +287,12 @@ class Store(Data):
                 timestamp(dossier.researched_at)
             elif dossier.state == "ready":
                 raise ValueError("Ready dossier lacks a research time")
-            validate_fields(dossier)
+            if dossier.evidence is None:
+                validate_fields(dossier)
+            else:
+                if dossier.researched_at is None:
+                    raise ValueError("Build evidence lacks a research time")
+                dossier.evidence.verify_fields(domain, dossier.fields)
         return self
 
 
@@ -229,7 +323,7 @@ class Snapshot(Data):
             if {"users", "tokens", "dossiers", "receipts"} <= state.keys():
                 dossiers = state["dossiers"]
                 if isinstance(dossiers, dict) and all(
-                    isinstance(dossier, dict) and Dossier.model_fields.keys() <= dossier.keys()
+                    isinstance(dossier, dict) and (Dossier.model_fields.keys() - {"evidence"}) <= dossier.keys()
                     for dossier in dossiers.values()
                 ):
                     return data

@@ -119,34 +119,31 @@ class Research:
             self.search(build, company_query(build.domain, OPERATIONS_QUERY_FIELDS), "lite"),
         )
         primary, primary_depth = exact
-        extracted = {}
+        full_page_urls = set()
         urls = {}
         for answer, depth in ((primary, primary_depth), (profile, "lite"), (operations, "lite")):
             if answer is None:
                 continue
-            raw_items = {
-                item.get("url"): item.get("content") for item in (answer.raw or {}).get("results", [])
-            }
+            if depth == "deep":
+                for item in (answer.raw or {}).get("results", []):
+                    url, text = item.get("url"), item.get("content")
+                    if isinstance(url, str) and url and isinstance(text, str) and text:
+                        title = item.get("title")
+                        build.evidence.add_page(Source(
+                            url, text, answer.provider, title if isinstance(title, str) else None,
+                        ))
+                        full_page_urls.add(url)
             for result in answer.results:
-                url = result.url
-                if not url:
-                    continue
-                if depth == "deep" and raw_items.get(url):
-                    # Deep results contain page prose in the provider's content field.
-                    extracted[url] = Source(url, result.content)
-                else:
-                    urls[url] = None
-
-        for source in extracted.values():
-            build.evidence.add_page(source)
+                if result.url and not urls.get(result.url):
+                    urls[result.url] = result.title or None
 
         # A mock or live result may repeat a URL across queries. Each remaining URL
         # is requested once and accounted on its own, including refusals and no-page replies.
         async with asyncio.TaskGroup() as group:
-            for url in urls.keys() - extracted.keys():
-                group.create_task(self.extract(build, url))
+            for url in urls.keys() - full_page_urls:
+                group.create_task(self.extract(build, url, urls[url]))
 
-    async def extract(self, build, url):
+    async def extract(self, build, url, title):
         async def extract():
             async with asyncio.timeout(self.timeout):
                 return await self.router.extract(url, format="markdown", data_apis=False)
@@ -154,7 +151,10 @@ class Research:
         reply = await build.call(1, extract)
         if reply is not None:
             for document in reply.documents:
-                build.evidence.add_page(Source(document.url, document.content))
+                build.evidence.add_page(Source(
+                    document.url, document.content, reply.provider,
+                    title if document.url == url else None, "extract",
+                ))
 
     async def gather_claims(self, build):
         query = (
@@ -194,7 +194,9 @@ def collect_claims(evidence, reply):
         excerpts = citation.extra.get("excerpts") or [citation.snippet]
         for excerpt in excerpts:
             if isinstance(excerpt, str):
-                evidence.add_claim(field, value, Source(citation.url, excerpt))
+                evidence.add_claim(
+                    field, value, Source(citation.url, excerpt, reply.provider, citation.title or None)
+                )
 
     for field in FIELDS:
         claim = reply.structured.get(field)
@@ -210,4 +212,7 @@ def collect_claims(evidence, reply):
                 continue
             url, excerpt = citation.get("url"), citation.get("excerpt")
             if isinstance(url, str) and isinstance(excerpt, str):
-                evidence.add_claim(field, claim.get("value"), Source(url, excerpt))
+                title = citation.get("title")
+                evidence.add_claim(field, claim.get("value"), Source(
+                    url, excerpt, reply.provider, title if isinstance(title, str) else None,
+                ))
