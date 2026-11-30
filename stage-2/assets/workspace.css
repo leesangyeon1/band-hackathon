@@ -5,6 +5,7 @@
   --ink: #172c25;
   --muted: #4e655d;
   --line: #d9e3da;
+  --control-line: #758b7c;
   --green: #175746;
   --green-dark: #113f33;
   --green-wash: #e7f1e9;
@@ -29,7 +30,7 @@ form { min-width: 0; }
 .skip:focus { top: 1rem; }
 
 .masthead { background: #163b30; color: #fff; border-bottom: 3px solid #91ad87; }
-.masthead :focus-visible { outline-color: #efd99e; }
+.masthead :focus-visible { outline-color: #ffcf84; }
 .masthead-inner { display: flex; align-items: center; gap: clamp(1rem, 4vw, 3.7rem); min-height: 4.7rem; max-width: 1240px; margin: auto; padding: .7rem clamp(1rem, 4vw, 2.5rem); }
 .brand { display: inline-flex; align-items: center; gap: .64rem; color: #fff; text-decoration: none; font-family: Georgia, serif; font-size: 1.48rem; font-weight: 700; letter-spacing: -.035em; }
 .brand:hover, .masthead a:hover { color: #fff; }
@@ -59,7 +60,7 @@ h2 { font-size: 1rem; line-height: 1.3; letter-spacing: -.01em; }
 .auth-form > div:empty, .stack > div:empty, .detail-feedback:empty { display: none; }
 .input-row { display: flex; flex-direction: column; gap: .3rem; min-width: 0; }
 .input-row label { font-size: .85rem; font-weight: 675; }
-.input-row input { display: block; width: 100%; min-height: 2.78rem; min-width: 0; border: 1px solid #9aac9f; border-radius: .45rem; padding: .57rem .7rem; color: var(--ink); background: #fdfefd; }
+.input-row input { display: block; width: 100%; min-height: 2.78rem; min-width: 0; border: 1px solid var(--control-line); border-radius: .45rem; padding: .57rem .7rem; color: var(--ink); background: #fdfefd; }
 .input-row input::placeholder { color: #5f716a; }
 .input-row input:read-only { background: #f0f4ec; }
 .input-help { color: var(--muted); font-size: .8rem; margin-top: -.7rem; }
@@ -68,7 +69,7 @@ h2 { font-size: 1rem; line-height: 1.3; letter-spacing: -.01em; }
 .primary, .secondary, .quiet { display: inline-flex; min-height: 2.62rem; align-items: center; justify-content: center; gap: .4rem; border: 1px solid transparent; border-radius: .46rem; padding: .54rem .9rem; font-size: .875rem; font-weight: 650; line-height: 1.3; text-decoration: none; }
 .primary { background: var(--green); border-color: var(--green); color: #fff; }
 .primary:hover { background: var(--green-dark); border-color: var(--green-dark); color: #fff; }
-.secondary { color: var(--green-dark); border-color: #9eb3a5; background: var(--paper); }
+.secondary { color: var(--green-dark); border-color: var(--control-line); background: var(--paper); }
 .secondary:hover { background: var(--green-wash); }
 .quiet { min-height: 2rem; background: transparent; color: #e8f1e7; padding: .35rem .5rem; white-space: nowrap; }
 .quiet:hover { background: #2e5549; }
