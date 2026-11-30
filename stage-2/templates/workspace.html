@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>Dossier</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='workspace.css') }}">
+    <script type="module" src="{{ url_for('static', filename='workspace.js') }}"></script>
+  </head>
+  <body data-screen="{{ screen }}" data-domain="{{ domain }}" data-request-host="{{ request_host }}">
+    <a class="skip" href="#main">Skip to content</a>
+    <header class="masthead">
+      <div class="masthead-inner">
+        <a class="brand" href="/" aria-label="Dossier home">
+          <span class="brand-mark" aria-hidden="true"></span><span>Dossier</span>
+        </a>
+        <nav class="main-nav" aria-label="Workspace">
+          <a href="/" {% if screen == 'list' %}aria-current="page"{% endif %}>Dossiers</a>
+          <a href="/contested" {% if screen == 'contested' %}aria-current="page"{% endif %}>Contested fields</a>
+        </nav>
+        <div id="account" class="account"></div>
+      </div>
+    </header>
+    <main id="main" class="workspace" tabindex="-1"></main>
+    <noscript><p class="workspace">Enable JavaScript to use the Dossier workspace.</p></noscript>
+  </body>
+</html>
