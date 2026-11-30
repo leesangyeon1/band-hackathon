@@ -160,11 +160,13 @@ class Batch:
             if build is not None and build.batch_id == self.id:
                 yield build
 
-    def available_units(self, dossiers):
-        committed = self.spent_units + sum(
-            job.spent_units + job.reserved_units for job in self.active_builds(dossiers)
-        )
-        return 0 if self.exhausted else self.budget_units - committed
+    def available_units(self, dossiers, *, include_reservations=True):
+        if self.exhausted:
+            return 0
+        active = list(self.active_builds(dossiers))
+        spent = self.spent_units + sum(build.spent_units for build in active)
+        reserved = sum(build.reserved_units for build in active) if include_reservations else 0
+        return self.budget_units - spent - reserved
 
     def view(self, dossiers):
         active = list(self.active_builds(dossiers))

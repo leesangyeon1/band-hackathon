@@ -187,10 +187,6 @@ class Service:
     def dispatch_build(self, dossier):
         self.workers.submit(self.run_build, self.state, dossier, dossier.build)
 
-    def run_batch(self, state, jobs):
-        for dossier, build in jobs:
-            self.run_build(state, dossier, build)
-
     def run_build(self, state, dossier, build):
         batch = state.batches.get(build.batch_id)
 
@@ -209,7 +205,9 @@ class Service:
                 if build.spent_units + build.reserved_units + units > MAX_BUILD_UNITS:
                     return False
                 if batch is not None and units > batch.available_units(state.dossiers):
-                    batch.exhausted = True
+                    # Another worker's pending call can still be refused and return its units.
+                    if units > batch.available_units(state.dossiers, include_reservations=False):
+                        batch.exhausted = True
                     return False
                 build.reserved_units += units
                 self.persist()
@@ -454,12 +452,12 @@ def create_batch():
                 build = Build(started_at, batch_id=batch.id)
                 dossier = Dossier(new_id("d_"), domain, build=build)
                 state.dossiers[domain] = dossier
-                jobs.append((dossier, build))
+                jobs.append(dossier)
         response = batch.view(state.dossiers)
         state.replays[scope] = relevant_body, response
         service.persist()
-        if jobs:
-            service.workers.submit(service.run_batch, state, jobs)
+        for dossier in jobs:
+            service.dispatch_build(dossier)
         return jsonify(response), 202
 
 
