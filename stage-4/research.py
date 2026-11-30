@@ -1,10 +1,12 @@
 """Discover evidence and render its pages through Nimble via WebRouter."""
 
 import asyncio
+import atexit
 import os
 import time
 from collections import defaultdict
 from enum import Enum, auto
+from threading import Lock, Thread
 from urllib.parse import urlsplit
 
 from web_router import AsyncWebRouter, Budget, Provider
@@ -28,7 +30,6 @@ FIELD_TYPES = {"founded_year": "integer", "funding_total": "integer"}
 QUERY_TERMS = (
     "official company legal registration headquarters CEO founded",
     "company employee headcount equity funding registry press coverage",
-    "executive leadership chief financial officer CFO COO CTO company management team",
 )
 
 
@@ -192,6 +193,20 @@ async def _render(router, budget, url, seconds):
     return response.documents if response is not None else []
 
 
+async def _discover(router, budget, domain, exact_seconds, seconds):
+    company_name = domain.split(".", 1)[0].replace("-", " ")
+    exact, targeted = await asyncio.gather(
+        _search(router, budget, domain, exact_seconds, exact=True),
+        _search(router, budget, f'{domain} "{company_name}"', seconds),
+    )
+    if not exact and not targeted:
+        return []
+    further = await asyncio.gather(*(
+        _search(router, budget, f"{domain} {terms}", seconds) for terms in QUERY_TERMS
+    ))
+    return [*exact, *targeted, *(url for result in further for url in result)]
+
+
 async def _gather_pages(router, budget, domain, urls, seconds):
     documents = {}
     lineage = {}
@@ -231,31 +246,21 @@ async def _gather_pages(router, budget, domain, urls, seconds):
     return documents, lineage
 
 
-async def _build(domain, charge, retrieved_at, reserve, release, available_units):
-    live = _live_provider()
+async def _build(router, live, domain, charge, retrieved_at, reserve, release, available_units):
     budget = ResearchBudget(charge, live, reserve, release, available_units)
     exact_seconds = LIVE_REQUEST_SECONDS if live else MOCK_EXACT_SECONDS
     seconds = LIVE_REQUEST_SECONDS if live else MOCK_REQUEST_SECONDS
     by_field = defaultdict(list)
 
-    async with AsyncWebRouter(
-        Provider.NIMBLE,
-        provider_config={"nimble": {"timeout": exact_seconds, "max_retries": 0}},
-    ) as router:
-        searches = [
-            _search(router, budget, domain, exact_seconds, exact=True),
-            *(_search(router, budget, f"{domain} {terms}", seconds) for terms in QUERY_TERMS),
-        ]
-        # Small budgets are more useful with enough room to render the discovered pages.
-        include_research = budget.available >= RESEARCH + len(searches) * LITE_SEARCH + 2 * RENDERED_EXTRACT
-        if include_research:
-            searches.append(_research_urls(router, budget, domain))
-        exact, *additional = await asyncio.gather(*searches)
-        research = additional.pop() if include_research else []
-        urls = list(dict.fromkeys(url for url in (
-            *research, *exact, *(url for result in additional for url in result),
-        ) if url_host(url)))
-        documents, lineage = await _gather_pages(router, budget, domain, urls, seconds)
+    # Small budgets are more useful with enough room to render the discovered pages.
+    discovery = _discover(router, budget, domain, exact_seconds, seconds)
+    planned_searches = 2 + len(QUERY_TERMS)
+    if budget.available >= RESEARCH + planned_searches * LITE_SEARCH + 2 * RENDERED_EXTRACT:
+        searched, research = await asyncio.gather(discovery, _research_urls(router, budget, domain))
+    else:
+        searched, research = await discovery, []
+    urls = list(dict.fromkeys(url for url in (*research, *searched) if url_host(url)))
+    documents, lineage = await _gather_pages(router, budget, domain, urls, seconds)
 
     versions = {}
     for url, (page, metadata) in documents.items():
@@ -270,8 +275,60 @@ async def _build(domain, charge, retrieved_at, reserve, release, available_units
     return None
 
 
+class ResearchRuntime:
+    """Share WebRouter connections across concurrent dossier builds in one process."""
+
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self.routers = {}
+        self.thread = Thread(target=self._serve, name="webrouter", daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        self.loop.run_forever()
+        try:
+            self.loop.run_until_complete(self._close_routers())
+        finally:
+            self.loop.close()
+
+    async def _close_routers(self):
+        await asyncio.gather(*(router.aclose() for router in self.routers.values()),
+                             return_exceptions=True)
+
+    def close(self):
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(timeout=2)
+
+    async def run(self, domain, charge, retrieved_at, reserve, release, available_units):
+        live = _live_provider()
+        configuration = os.environ.get("NIMBLE_BASE_URL"), os.environ.get("NIMBLE_API_KEY")
+        router = self.routers.get(configuration)
+        if router is None:
+            seconds = LIVE_REQUEST_SECONDS if live else MOCK_EXACT_SECONDS
+            router = AsyncWebRouter(
+                Provider.NIMBLE,
+                provider_config={"nimble": {"timeout": seconds, "max_retries": 0}},
+            )
+            self.routers[configuration] = router
+        return await _build(router, live, domain, charge, retrieved_at, reserve, release, available_units)
+
+
+_runtime = None
+_runtime_lock = Lock()
+
+
 def build(domain, charge, retrieved_at, *, reserve=None, release=None, available_units=None):
     """Build one dossier with its candidate set, or fail when no provider answered."""
+    global _runtime
+
     if (reserve is None) != (release is None):
         raise ValueError("A durable reservation requires both callbacks.")
-    return asyncio.run(_build(domain, charge, retrieved_at, reserve, release, available_units))
+    with _runtime_lock:
+        if _runtime is None:
+            _runtime = ResearchRuntime()
+            atexit.register(_runtime.close)
+        runtime = _runtime
+    future = asyncio.run_coroutine_threadsafe(
+        runtime.run(domain, charge, retrieved_at, reserve, release, available_units), runtime.loop,
+    )
+    return future.result()
