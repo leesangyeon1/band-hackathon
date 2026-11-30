@@ -28,7 +28,8 @@ SUFFIXES = (
 ALNUM = r"[\p{L}\p{Nd}]"
 LEFT = rf"(?<!{ALNUM})"
 RIGHT = rf"(?!{ALNUM})"
-CAPITALIZED = rf"{LEFT}\p{{Lu}}\p{{Ll}}+{RIGHT}"
+CAPITALIZED_WORD = r"\p{Lu}\p{Ll}+"
+CAPITALIZED = rf"{LEFT}{CAPITALIZED_WORD}{RIGHT}"
 UPPERCASE = rf"{LEFT}\p{{Lu}}{{2,}}{RIGHT}"
 NAME_WORD = rf"(?:{CAPITALIZED}|{UPPERCASE})"
 NUMBER = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
@@ -46,7 +47,7 @@ AMOUNT = re.compile(
 )
 PERSON_RUN = re.compile(rf"{CAPITALIZED}(?: {CAPITALIZED})*")
 PLACE_RUN = re.compile(rf"{CAPITALIZED}(?:[ -]{CAPITALIZED})*")
-HEADER_LINE = re.compile(r"^[A-Z][a-zA-Z]*(?:-[A-Z][a-zA-Z]*)*: .*$")
+HEADER_LINE = re.compile(rf"{CAPITALIZED_WORD}(?:-{CAPITALIZED_WORD})*: .*")
 END_OF_SENTENCE = re.compile(r"""[.!?]["”’)]*(?=\s)""")
 
 
@@ -129,8 +130,8 @@ def number_values(sentence, field):
         if not any(number.start() < amount.end() and amount.start() < number.end() for amount in amounts)
     )
     if field == "founded_year":
-        return {int(n) for n in numbers if len(n) == 4 and n.isascii() and n.isdecimal()
-                and 1800 <= int(n) <= 2099}
+        digits = (number.replace(",", "") for number in numbers)
+        return {int(n) for n in digits if len(n) == 4 and n.isdecimal() and 1800 <= int(n) <= 2099}
     return {headcount_range(int(n.replace(",", ""))) for n in numbers
             if "." not in n and int(n.replace(",", "")) > 0}
 

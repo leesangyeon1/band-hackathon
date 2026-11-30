@@ -7,13 +7,15 @@ from urllib.parse import urlsplit
 
 from web_router import AsyncWebRouter, ExtractFailedError, ProviderError, WebRouterError
 
-from evidence import Evidence, FIELDS, Source
+from evidence import Evidence, FIELDS, PHRASES, Source
 
 
 logger = logging.getLogger(__name__)
 BUILD_BUDGET = 80
 SEARCH_PRICES = {"lite": 1, "fast": 5, "deep": 15}
 INTEGER_FIELDS = {"founded_year", "funding_total"}
+PROFILE_QUERY_FIELDS = ("legal_name", "hq_city", "ceo", "founded_year")
+OPERATIONS_QUERY_FIELDS = ("headcount_range", "funding_total")
 OUTPUT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -39,7 +41,7 @@ class Build:
 
     async def call(self, cost, call):
         if self.spent + self.pending + cost > BUILD_BUDGET:
-            return None, False
+            return None
         self.pending += cost
         charged = cost
         try:
@@ -47,19 +49,19 @@ class Build:
         except ExtractFailedError:
             # A response saying no page was obtained is itself a successful provider call.
             self.succeeded = True
-            return None, False
+            return None
         except (WebRouterError, TimeoutError) as error:
             status = error.status_code if isinstance(error, ProviderError) else None
             if status is not None:
                 charged = 0
-            return None, status is not None
+            return None
         except Exception as error:
             # Never write provider response bodies, request headers or secrets to logs.
             logger.warning("Provider response could not be processed (%s).", type(error).__name__)
-            return None, False
+            return None
         else:
             self.succeeded = True
-            return result, False
+            return result
         finally:
             self.pending -= cost
             self.spent += charged
@@ -104,20 +106,22 @@ class Research:
         return await build.call(SEARCH_PRICES[depth], search)
 
     async def exact_search(self, build):
-        reply, refused = await self.search(build, build.domain, "deep")
-        if refused:
-            return await self.search(build, build.domain, "lite")
-        return reply, False
+        reply = await self.search(build, build.domain, "deep")
+        if reply is not None:
+            return reply, "deep"
+        # Retry only after the first call ends without a successful reply.
+        return await self.search(build, build.domain, "lite"), "lite"
 
     async def gather_pages(self, build):
-        exact, profile, finance = await asyncio.gather(
+        exact, profile, operations = await asyncio.gather(
             self.exact_search(build),
-            self.search(build, f"{build.domain} company about legal name headquarters CEO history", "lite"),
-            self.search(build, f"{build.domain} company workforce headcount employees total equity funding", "lite"),
+            self.search(build, company_query(build.domain, PROFILE_QUERY_FIELDS), "lite"),
+            self.search(build, company_query(build.domain, OPERATIONS_QUERY_FIELDS), "lite"),
         )
+        primary, primary_depth = exact
         extracted = {}
         urls = {}
-        for index, (answer, _) in enumerate((exact, profile, finance)):
+        for answer, depth in ((primary, primary_depth), (profile, "lite"), (operations, "lite")):
             if answer is None:
                 continue
             raw_items = {
@@ -127,7 +131,7 @@ class Research:
                 url = result.url
                 if not url:
                     continue
-                if index == 0 and raw_items.get(url):
+                if depth == "deep" and raw_items.get(url):
                     # Deep results contain page prose in the provider's content field.
                     extracted[url] = Source(url, result.content)
                 else:
@@ -147,7 +151,7 @@ class Research:
             async with asyncio.timeout(self.timeout):
                 return await self.router.extract(url, format="markdown", data_apis=False)
 
-        reply, _ = await build.call(1, extract)
+        reply = await build.call(1, extract)
         if reply is not None:
             for document in reply.documents:
                 build.evidence.add_page(Source(document.url, document.content))
@@ -159,7 +163,7 @@ class Research:
             "funding in whole US dollars. Supply source URLs and exact supporting excerpts. "
             "Leave unsupported fields null and exclude namesakes."
         )
-        job, _ = await build.call(
+        job = await build.call(
             25, lambda: self.router.submit_research(query, output_schema=OUTPUT_SCHEMA)
         )
         if job is None:
@@ -169,6 +173,11 @@ class Research:
         except WebRouterError:
             return
         collect_claims(build.evidence, reply)
+
+
+def company_query(domain, fields):
+    phrases = " ".join(phrase for field in fields for phrase in PHRASES[field])
+    return f"{domain} company {phrases}"
 
 
 def collect_claims(evidence, reply):

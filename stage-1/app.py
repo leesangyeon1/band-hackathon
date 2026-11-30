@@ -60,13 +60,12 @@ async def health(request):
 async def reset(request):
     body = await object_body(request)
     now, _ = clock_time(body)
-    if "users" not in body:
-        raise invalid("users is required.")
-    if not isinstance(body["users"], list):
+    fixture_users = body.get("users", [])
+    if not isinstance(fixture_users, list):
         raise malformed("users must be an array.")
     seeds = {}
     user_ids = set()
-    for seed in body["users"]:
+    for seed in fixture_users:
         if not isinstance(seed, dict):
             raise malformed("Each user must be an object.")
         user_id = string(seed, "id")
