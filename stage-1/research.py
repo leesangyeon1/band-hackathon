@@ -3,6 +3,7 @@
 import os
 import time
 from collections.abc import Callable
+from enum import Enum, auto
 from urllib.parse import urlsplit
 
 from web_router import Budget, Provider, WebRouter
@@ -12,17 +13,27 @@ from evidence import FIELD_NAMES, empty_fields, page_evidence, supported_value
 
 
 UNIT_LIMIT = 80
+LITE_SEARCH = 1
 DEEP_SEARCH = 15
 EXTRACT = 1
 RESEARCH = 25
 LIVE_REQUEST_SECONDS = 32
 MOCK_REQUEST_SECONDS = 3
+MOCK_EXACT_SEARCH_SECONDS = 12
 LIVE_BUILD_SECONDS = 292
 FIELD_TYPES = {"founded_year": "integer", "funding_total": "integer"}
 QUERY_TERMS = (
     "registered name headquarters chief executive",
     "founding year employee headcount total equity funding",
 )
+
+
+class CallOutcome(Enum):
+    ANSWERED = auto()
+    REFUSED = auto()
+    THROTTLED = auto()
+    NO_ANSWER = auto()
+    SKIPPED = auto()
 
 
 def _is_live() -> bool:
@@ -91,6 +102,7 @@ def build(domain: str, charge: Callable[[int], None]) -> dict | None:
     live = _is_live()
     end = time.monotonic() + LIVE_BUILD_SECONDS
     request_seconds = LIVE_REQUEST_SECONDS if live else MOCK_REQUEST_SECONDS
+    exact_search_seconds = LIVE_REQUEST_SECONDS if live else MOCK_EXACT_SEARCH_SECONDS
     fields = empty_fields()
     spent = 0
     succeeded = False
@@ -105,7 +117,7 @@ def build(domain: str, charge: Callable[[int], None]) -> dict | None:
     def call(units: int, operation, *, missing_page_costs: bool = False):
         nonlocal succeeded
         if spent + units > UNIT_LIMIT or (live and time.monotonic() + request_seconds > end):
-            return None, None
+            return None, CallOutcome.SKIPPED
         try:
             response = operation()
         except ProviderError as error:
@@ -113,29 +125,34 @@ def build(domain: str, charge: Callable[[int], None]) -> dict | None:
             if missing_page_costs and status == 404:
                 record(units)
                 succeeded = True
-            elif status is None:
+                return None, CallOutcome.ANSWERED
+            if status is None:
                 record(units)
-            return None, status
+                return None, CallOutcome.NO_ANSWER
+            return None, CallOutcome.THROTTLED if status == 429 else CallOutcome.REFUSED
         except DeadlineExceededError as error:
+            # WebRouter attaches a cause for an in-flight timeout, but none
+            # when its deadline prevents the provider call from starting.
             if error.__cause__ is not None:
                 record(units)
-            return None, None
+                return None, CallOutcome.NO_ANSWER
+            return None, CallOutcome.SKIPPED
         except WebRouterError:
-            return None, None
+            return None, CallOutcome.SKIPPED
         record(units)
         succeeded = True
-        return response, None
+        return response, CallOutcome.ANSWERED
 
     with WebRouter(
         Provider.NIMBLE,
-        provider_config={"nimble": {"timeout": request_seconds, "max_retries": 0}},
+        provider_config={"nimble": {"timeout": exact_search_seconds, "max_retries": 0}},
     ) as router:
-        def search(query: str) -> int | None:
-            response, status = call(
-                DEEP_SEARCH,
+        def search(query: str, *, seconds: int = request_seconds, lite: bool = False) -> CallOutcome:
+            response, outcome = call(
+                LITE_SEARCH if lite else DEEP_SEARCH,
                 lambda: router.search(
-                    query, search_depth="deep", max_results=10,
-                    budget=Budget(time_limit_s=request_seconds),
+                    query, search_depth="lite" if lite else "deep", max_results=10,
+                    budget=Budget(time_limit_s=seconds),
                 ),
             )
             if response is not None:
@@ -147,19 +164,20 @@ def build(domain: str, charge: Callable[[int], None]) -> dict | None:
                 for result in response.results:
                     if result.url in scanned:
                         continue
-                    body = bodies.get(result.url)
+                    body = None if lite else bodies.get(result.url)
                     if body:
                         _collect_page(fields, domain, result.url, body)
                         scanned.add(result.url)
                     elif result.url and result.url not in missing_text:
                         missing_text.append(result.url)
-            return status
+            return outcome
 
-        exact_status = search(domain)
-        if exact_status is not None:
-            if exact_status == 429:
+        exact_outcome = search(domain, seconds=exact_search_seconds)
+        if exact_outcome in (CallOutcome.REFUSED, CallOutcome.THROTTLED, CallOutcome.NO_ANSWER):
+            if exact_outcome is CallOutcome.THROTTLED:
                 time.sleep(1.05)
-            search(domain)
+            # A paid retry uses lite search to leave room for full-page searches and research.
+            search(domain, seconds=exact_search_seconds, lite=exact_outcome is CallOutcome.NO_ANSWER)
         for terms in QUERY_TERMS:
             if _complete(fields):
                 break
