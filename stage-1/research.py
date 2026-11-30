@@ -113,7 +113,7 @@ class Research:
         exact, profile, finance = await asyncio.gather(
             self.exact_search(build),
             self.search(build, f"{build.domain} company about legal name headquarters CEO history", "lite"),
-            self.search(build, f"{build.domain} company workforce total equity funding", "lite"),
+            self.search(build, f"{build.domain} company workforce headcount employees total equity funding", "lite"),
         )
         extracted = {}
         urls = {}
