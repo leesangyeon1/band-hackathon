@@ -1,8 +1,9 @@
 """Build-order history, effective dates, and reconstruction of prior-stage exports."""
 
-from candidates import effective_date, extracted_pages, legacy_evidence, page_metadata, select_profile
+from candidates import current_origins, effective_date, extracted_pages, investor_dates, legacy_evidence, member_origins, page_metadata, select_profile
+from lineage import url_host
 from state import BuildRecord, Change, DossierField, HistoryEntry, PageVersion, instant, unknown_fields
-from support import FIELDS, PROFILE_FIELDS
+from support import FIELDS, PROFILE_FIELDS, STAGE3_FIELDS
 
 
 def moment(value):
@@ -42,6 +43,14 @@ def selected_titles(field):
 
 
 def entry_type(field, old, new):
+    if field == "investors":
+        before = set(old.value or ()) if old else set()
+        after = set(new.value or ())
+        dates = investor_dates([row.model_dump() for row in new.candidates or ()])
+        backdated = old and old.true_from and not (before - after) and all(
+            dates.get(name) and dates[name] <= old.true_from for name in after - before
+        )
+        return "correction" if backdated else "change"
     if field != "executives":
         return "correction" if correction(old, new) else "change"
     before, after = selected_titles(old), selected_titles(new)
@@ -51,6 +60,29 @@ def entry_type(field, old, new):
         if (before[title].value if title in before else None) != (after[title].value if title in after else None)
     ]
     return "correction" if differing and all(correction(a, b) for a, b in differing) else "change"
+
+
+def annotate_origins(prior, current):
+    standing = {name: {} for name in PROFILE_FIELDS}
+    for index, build in enumerate((*prior, current)):
+        if build.fields is None:
+            continue
+        for name, field in build.fields.items():
+            public = field.public()
+            members = member_origins(public)
+            previous = standing[name]
+            active = {}
+            for member, origins in members.items():
+                accumulated, since = previous.get(member, (set(), None))
+                accumulated = accumulated | origins
+                active[member] = accumulated, since or ((index, build.time) if len(accumulated) >= 2 else None)
+            standing[name] = active
+            if build is current:
+                current_keys = current_origins(public)
+                field.origins = current_keys["origins"]
+                field.corroborated = current_keys["corroborated"]
+                qualified = [since for _, since in active.values()]
+                field.corroborated_since = max(qualified)[1] if qualified and all(qualified) else None
 
 
 def record_completed(snapshot, dossier, build):
@@ -64,6 +96,7 @@ def record_completed(snapshot, dossier, build):
                 key = candidate.title or field, candidate.value, candidate.url, candidate.provider
                 seen.setdefault(key, candidate.learned_at or prior.time)
         track_learning(build, seen, previous)
+        annotate_origins(dossier.builds, build)
 
         for name in PROFILE_FIELDS:
             new = build.fields[name]
@@ -129,10 +162,13 @@ def effective_values(dossier, true_at, as_of):
             for field, rows in active.candidates.items():
                 for row in rows:
                     options.setdefault(row.title or field, []).append(row.model_dump())
-    return {
-        field: {key: value[key] for key in ("value", "true_from", "citations")}
-        for field, value in select_profile(options).items()
-    }
+    profile = select_profile(options)
+    reference = ready_at(dossier, as_of)
+    for field, value in profile.items():
+        if reference and value["value"] == reference.fields[field].public()["value"]:
+            value["corroborated_since"] = reference.fields[field].corroborated_since
+    keys = ("value", "true_from", "citations", "origins", "corroborated", "corroborated_since")
+    return {field: {key: value[key] for key in keys} for field, value in profile.items()}
 
 
 def as_models(fields):
@@ -152,6 +188,7 @@ def projection(dossier, legacy):
                 match = recovered.get((row["url"], row["value"]))
                 row["true_from"] = match["true_from"] if match else effective_date(None, row["published_at"])
                 row["learned_at"] = row["retrieved_at"]
+                row["origin"] = row["origin"] or url_host(row["url"])
         fields = select_profile(options)
     else:
         fields = source.fields()
@@ -176,6 +213,7 @@ def native_stage2_record(dossier, build):
         rows = [candidate.model_dump() for candidate in build.fields[name].candidates or ()]
         options[name] = rows
         for row in rows:
+            row["origin"] = row["origin"] or url_host(row["url"])
             url = row["url"]
             version = pages.setdefault(url, {
                 "url": url, "true_from": effective_date(None, row["published_at"]), "candidates": {},
@@ -186,7 +224,7 @@ def native_stage2_record(dossier, build):
     build.versions = [PageVersion.model_validate(version) for version in pages.values()]
 
 
-def validate_stage3(snapshot):
+def validate_current(snapshot):
     """Verify record links without reordering genuine feed entries or snapshots."""
     for dossier in snapshot.dossiers.values():
         if set(dossier.history) != set(PROFILE_FIELDS):
@@ -215,14 +253,37 @@ def validate_stage3(snapshot):
                 actual = build.fields[name].public()
                 if actual["value"] is not None and actual["learned_at"] is None:
                     raise ValueError("Selected field must record when it was learned.")
-                if any(actual[key] != value for key, value in expected.items() if key != "learned_at"):
+                if any(actual[key] != value for key, value in expected.items() if key not in ("learned_at", "corroborated_since")):
                     raise ValueError("Stored candidates do not match the selection rule.")
+
+
+def upgrade_stage3(snapshot):
+    for dossier in snapshot.dossiers.values():
+        if set(dossier.history) != set(STAGE3_FIELDS):
+            raise ValueError("Invalid legacy history.")
+        dossier.history["investors"] = []
+        for index, build in enumerate(dossier.builds):
+            if build.versions is None:
+                raise ValueError("Missing Stage 3 page versions.")
+            if build.fields is None:
+                continue
+            if set(build.fields) != set(STAGE3_FIELDS):
+                raise ValueError("Invalid Stage 3 dossier fields.")
+            build.fields["investors"] = DossierField.model_validate(unknown_fields()["investors"])
+            for rows in (candidates_of(build.fields), candidates_in_versions(build.versions)):
+                for _, candidate in rows:
+                    candidate.origin = candidate.origin or url_host(candidate.url)
+            annotate_origins(dossier.builds[:index], build)
 
 
 def migrate_snapshot(snapshot):
     """Project Stage 1 evidence and retain verified Stage 2 build boundaries offline."""
+    if snapshot.schema_stage == 4:
+        validate_current(snapshot)
+        return
     if snapshot.schema_stage == 3:
-        validate_stage3(snapshot)
+        upgrade_stage3(snapshot)
+        snapshot.schema_stage = 4
         return
     if snapshot.changes or any(dossier.legacy_builds or any(dossier.history.values()) for dossier in snapshot.dossiers.values()):
         raise ValueError("Legacy exports do not contain temporal records.")
@@ -240,9 +301,10 @@ def migrate_snapshot(snapshot):
 
         known = {}
         previous = None
-        for build in dossier.builds:
+        for index, build in enumerate(dossier.builds):
             if build.fields is not None:
                 track_learning(build, known, previous)
+                annotate_origins(dossier.builds[:index], build)
                 previous = build
         if previous:
             for field, result in previous.fields.items():
@@ -252,4 +314,4 @@ def migrate_snapshot(snapshot):
                         type="initial", value=result.value, true_from=result.true_from,
                         learned_at=previous.time, citations=result.citations,
                     ))
-    snapshot.schema_stage = 3
+    snapshot.schema_stage = 4

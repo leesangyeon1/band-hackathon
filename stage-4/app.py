@@ -4,6 +4,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -18,8 +19,9 @@ from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from ledger import Ledger
 from research import Build, web_router
-from state import Clock, Dossier, EMAIL, Export, Replay, Snapshot, User, day, hash_password, instant, normalized_domain, verify_password
+from state import Batch, Clock, Dossier, EMAIL, Export, PendingBuild, Replay, Snapshot, User, day, hash_password, instant, normalized_domain, verify_password
 from storage import Storage
 from timeline import effective_values, historical_dossier, migrate_snapshot, ready_at, record_completed
 from support import PROFILE_FIELDS
@@ -28,6 +30,7 @@ from support import PROFILE_FIELDS
 BEARER = re.compile(r"Bearer +([A-Za-z0-9_-]+)", re.IGNORECASE | re.ASCII)
 DECIMAL = re.compile(r"[0-9]+")
 ASSETS = Path(__file__).with_name("assets")
+LOGGER = logging.getLogger(__name__)
 
 
 class Json(JSONResponse):
@@ -153,6 +156,11 @@ class Service:
         self.active = {}
         self.passwords = ThreadPoolExecutor(max_workers=4, thread_name_prefix="password")
         self.router = web_router() if os.environ.get("NIMBLE_API_KEY") else None
+        self.ledger = Ledger(lambda: self.data, self.save)
+        if self.data.schema_stage != 4:
+            migrate_snapshot(self.data)
+            self.save()
+        self.ledger.recover()
 
     async def password_work(self, operation, *args):
         return await asyncio.get_running_loop().run_in_executor(self.passwords, operation, *args)
@@ -173,6 +181,7 @@ class Service:
         self.cancel_builds()
         self.data = data
         self.clock.fixed = clock
+        self.ledger.notify()
 
     def owner(self, request):
         bearer = BEARER.fullmatch(request.headers.get("Authorization", ""))
@@ -191,7 +200,7 @@ class Service:
         replay = self.data.replays.get(owner, {}).get(path, {}).get(key)
         if replay is None:
             return None
-        if replay.body != body:
+        if json.dumps(replay.body, sort_keys=True) != json.dumps(body, sort_keys=True):
             raise ApiError(409, "idempotency_key_reuse", "This key already belongs to a different request.")
         return Json(replay.response.model_dump())
 
@@ -204,20 +213,38 @@ class Service:
         entry = self.active.get(domain)
         return entry[0] if entry else None
 
-    def start_build(self, request, dossier):
+    def start_build(self, request, dossier, *, batch_id=None):
         if dossier.domain not in self.active:
             timestamp, received = request.scope["received"]
-            build = Build(self.router, dossier.domain, timestamp, received)
+            job = PendingBuild(time=timestamp, batch_id=batch_id)
+            self.data.pending[dossier.domain] = job
+            build = Build(self.router, dossier.domain, job, received, self.ledger)
             task = asyncio.create_task(self.complete(dossier, build))
             self.active[dossier.domain] = build, task
 
     async def complete(self, dossier, build):
-        record = await build.run()
+        try:
+            record = await build.run()
+        except Exception as error:
+            LOGGER.error("Build aborted with %s.", type(error).__name__)
+            record = self.ledger.interrupted(build.job)
         # A reset/import may replace the dossier while a provider call is waiting.
         if self.active_build(dossier.domain) is build:
             record_completed(self.data, dossier, record)
+            self.ledger.finish(dossier.domain, build.job, record)
             self.save()
             self.active.pop(dossier.domain)
+
+    def batch_view(self, batch):
+        jobs = [job for job in self.data.pending.values() if job.batch_id == batch.id]
+        return {
+            "batch_id": batch.id, "state": "running" if jobs else "done", "budget_units": batch.budget_units,
+            "spent_units": batch.spent_units + sum(job.spent for job in jobs),
+            "dossiers": [
+                {"domain": domain, "state": self.data.dossiers[domain].summary(self.active_build(domain))["state"]}
+                for domain in batch.domains
+            ],
+        }
 
     async def close(self):
         tasks = self.cancel_builds()
@@ -330,7 +357,8 @@ async def advance_clock(request):
 
 async def export_state(request):
     service = request.app.state.service
-    snapshot = {"track": "dossier", "format_version": 1, "state": service.data.model_dump(mode="json", by_alias=True)}
+    state = service.data.model_dump(mode="json", by_alias=True, exclude={"pending"})
+    snapshot = {"track": "dossier", "format_version": 1, "state": state}
     return Json(snapshot, headers={"Cache-Control": "no-store"})
 
 
@@ -341,6 +369,8 @@ async def import_state(request):
         raise invalid("Unrecognized dossier snapshot.")
     try:
         snapshot = Export.model_validate(data)
+        if snapshot.state.pending:
+            raise ValueError("Transfer snapshots do not contain running builds.")
         migrate_snapshot(snapshot.state)
     except (ValidationError, RecursionError, ValueError):
         raise invalid("Unrecognized or invalid dossier snapshot.") from None
@@ -370,6 +400,52 @@ async def create_dossier(request):
     response = dossier.summary(service.active_build(domain))
     service.remember(owner, path, key, body, response)
     return Json(response, status_code=status)
+
+
+async def create_batch(request):
+    service = request.app.state.service
+    service.owner(request)
+    key = idempotency(request)
+    data = await body_object(request)
+    owner = service.owner(request)
+    path = "/batches"
+    body = {name: data[name] for name in ("domains", "budget_units") if name in data}
+    replay = service.existing_replay(owner, path, key, body)
+    if replay is not None:
+        return replay
+    domains = body.get("domains")
+    if "domains" not in body:
+        raise invalid("domains is required.")
+    if not isinstance(domains, list):
+        raise malformed("domains must be an array.")
+    if not 1 <= len(domains) <= 50 or any(not isinstance(domain, str) for domain in domains):
+        raise invalid("Provide 1 to 50 valid domain names.")
+    normalized = [domain_value(domain) for domain in domains]
+    if len(set(normalized)) != len(normalized):
+        raise invalid("Batch domains must be distinct.")
+    budget = body.get("budget_units")
+    if type(budget) is not int or not 1 <= budget <= 100000:
+        raise invalid("budget_units must be an integer from 1 to 100000.")
+
+    batch = Batch(id=uuid4().hex, owner=owner, domains=normalized, budget_units=budget)
+    service.data.batches[batch.id] = batch
+    for domain in normalized:
+        if domain not in service.data.dossiers:
+            dossier = Dossier(id=uuid4().hex, domain=domain)
+            service.data.dossiers[domain] = dossier
+            service.start_build(request, dossier, batch_id=batch.id)
+    response = service.batch_view(batch)
+    service.remember(owner, path, key, body, response)
+    return Json(response, status_code=202)
+
+
+async def detail_batch(request):
+    service = request.app.state.service
+    owner = service.owner(request)
+    batch = service.data.batches.get(request.path_params["batch_id"])
+    if batch is None or batch.owner != owner:
+        raise not_found()
+    return Json(service.batch_view(batch))
 
 
 def get_dossier(service, path_domain):
@@ -539,6 +615,8 @@ def create_app():
             Route("/auth/signup", signup, methods=["POST"]),
             Route("/auth/login", login, methods=["POST"]),
             Route("/changes", changes_feed),
+            Route("/batches", create_batch, methods=["POST"]),
+            Route("/batches/{batch_id}", detail_batch),
             Route("/dossiers", list_dossiers),
             Route("/dossiers", create_dossier, methods=["POST"]),
             Route("/dossiers/{domain:path}/refresh", refresh_dossier, methods=["POST"]),

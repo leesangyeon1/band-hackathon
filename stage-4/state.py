@@ -9,7 +9,7 @@ import re
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, model_validator
 
-from support import FIELDS, HEADCOUNTS, PROFILE_FIELDS
+from support import FIELDS, HEADCOUNTS, PROFILE_FIELDS, STAGE3_FIELDS
 
 
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -28,7 +28,8 @@ ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 def unknown_fields():
     return {
-        name: {"value": None, "status": "unknown", "citations": [], "candidates": [], "true_from": None, "learned_at": None}
+        name: {"value": None, "status": "unknown", "citations": [], "candidates": [], "true_from": None,
+               "learned_at": None, "origins": [], "corroborated": False, "corroborated_since": None}
         for name in PROFILE_FIELDS
     }
 
@@ -123,6 +124,7 @@ class Candidate(Citation):
     title: Literal["cfo", "coo", "cto"] | None = None
     true_from: str | None = None
     learned_at: str | None = None
+    origin: str | None = None
 
     @model_validator(mode="after")
     def check_dates(self):
@@ -141,7 +143,7 @@ class Executive(SnapshotModel):
     name: str
 
 
-SelectedValue = str | int | list[Executive] | None
+SelectedValue = str | int | list[Executive] | list[str] | None
 
 
 class PageVersion(SnapshotModel):
@@ -198,6 +200,8 @@ class ResearchCall(SnapshotModel):
     http_status: int | None = None
     response: JsonValue = None
     attempts: list[int | None] = Field(default_factory=list)
+    reserved_units: Annotated[int, Field(ge=0, le=80)] = 0
+    in_flight: bool = False
 
 
 class DossierField(SnapshotModel):
@@ -207,6 +211,9 @@ class DossierField(SnapshotModel):
     candidates: list[Candidate] | None = None
     true_from: str | None = None
     learned_at: str | None = None
+    origins: list[str] = Field(default_factory=list)
+    corroborated: bool = False
+    corroborated_since: str | None = None
 
     @model_validator(mode="after")
     def consistent_answer(self):
@@ -215,7 +222,8 @@ class DossierField(SnapshotModel):
         if self.learned_at is not None:
             instant(self.learned_at)
         if self.value is None:
-            if self.status != "unknown" or self.citations or self.candidates or self.true_from or self.learned_at:
+            if (self.status != "unknown" or self.citations or self.true_from or self.learned_at
+                    or any(row.selected for row in self.candidates or ())):
                 raise ValueError("Invalid unknown field.")
         elif self.status == "unknown" or not self.citations:
             raise ValueError("Known field requires evidence.")
@@ -254,8 +262,8 @@ class BuildRecord(SnapshotModel):
             if self.fields is not None:
                 raise ValueError("Failed build contains fields.")
             return self
-        expected_fields = FIELDS if self.versions is None else PROFILE_FIELDS
-        if self.fields is None or set(self.fields) != set(expected_fields):
+        allowed = [set(FIELDS)] if self.versions is None else [set(STAGE3_FIELDS), set(PROFILE_FIELDS)]
+        if self.fields is None or set(self.fields) not in allowed:
             raise ValueError("Ready build requires all fields.")
         for name, field in self.fields.items():
             candidate_type = int if name in ("founded_year", "funding_total") else str
@@ -263,8 +271,10 @@ class BuildRecord(SnapshotModel):
                    for candidate in field.candidates or ()):
                 raise ValueError("Invalid candidate field or value type.")
             if field.value is None:
+                if name != "investors" and field.candidates:
+                    raise ValueError("Unknown field has candidates.")
                 continue
-            expected = list if name == "executives" else int if name in ("founded_year", "funding_total") else str
+            expected = list if name in ("executives", "investors") else int if name in ("founded_year", "funding_total") else str
             if type(field.value) is not expected:
                 raise ValueError("Invalid field value type.")
             if name == "headcount_range" and field.value not in COUNTS:
@@ -314,9 +324,45 @@ class WriteResponse(SnapshotModel):
     state: Literal["building", "ready", "failed"]
 
 
+class BatchDossier(SnapshotModel):
+    domain: str
+    state: Literal["building", "ready", "failed"]
+
+
+class BatchResponse(SnapshotModel):
+    batch_id: IDENTIFIER
+    state: Literal["running", "done"]
+    budget_units: int
+    spent_units: int
+    dossiers: list[BatchDossier]
+
+
+class Batch(SnapshotModel):
+    id: IDENTIFIER
+    owner: IDENTIFIER
+    domains: list[str]
+    budget_units: Annotated[int, Field(ge=1, le=100000)]
+    spent_units: Annotated[int, Field(ge=0)] = 0
+    exhausted: bool = False
+
+
+class PendingBuild(SnapshotModel):
+    time: str
+    batch_id: IDENTIFIER | None = None
+    calls: list[ResearchCall] = Field(default_factory=list)
+
+    @property
+    def spent(self):
+        return sum(call.units for call in self.calls)
+
+    @property
+    def budgeted(self):
+        return sum(max(call.reserved_units, call.units) for call in self.calls)
+
+
 class Replay(SnapshotModel):
-    body: dict[str, str]
-    response: WriteResponse
+    body: dict[str, JsonValue]
+    response: WriteResponse | BatchResponse
 
 
 class Snapshot(SnapshotModel):
@@ -324,12 +370,14 @@ class Snapshot(SnapshotModel):
     tokens: dict[str, IDENTIFIER]
     dossiers: dict[str, Dossier]
     replays: dict[str, dict[str, dict[str, Replay]]]
-    schema_stage: Literal[3] | None = None
+    schema_stage: Literal[3, 4] | None = None
     changes: list[Change] = Field(default_factory=list)
+    batches: dict[str, Batch] = Field(default_factory=dict)
+    pending: dict[str, PendingBuild] = Field(default_factory=dict)
 
     @classmethod
     def empty(cls, users=None):
-        return cls(users=users or {}, tokens={}, dossiers={}, replays={}, schema_stage=3)
+        return cls(users=users or {}, tokens={}, dossiers={}, replays={}, schema_stage=4)
 
     @model_validator(mode="after")
     def check_references(self):
@@ -345,18 +393,48 @@ class Snapshot(SnapshotModel):
         if any(change.seq != index or change.domain not in self.dossiers or change.field not in PROFILE_FIELDS
                for index, change in enumerate(self.changes, 1)):
             raise ValueError("Invalid change feed.")
+        for bid, batch in self.batches.items():
+            if batch.id != bid or batch.owner not in user_ids or not 1 <= len(batch.domains) <= 50:
+                raise ValueError("Invalid batch.")
+            if len(set(batch.domains)) != len(batch.domains) or any(domain not in self.dossiers for domain in batch.domains):
+                raise ValueError("Invalid batch dossiers.")
+            reservations = sum(job.budgeted for job in self.pending.values() if job.batch_id == bid)
+            if batch.spent_units + reservations > batch.budget_units:
+                raise ValueError("Batch budget exceeded.")
+        for domain, job in self.pending.items():
+            instant(job.time)
+            if domain not in self.dossiers or job.budgeted > 80 or (
+                job.batch_id is not None and (job.batch_id not in self.batches or domain not in self.batches[job.batch_id].domains)
+            ):
+                raise ValueError("Invalid pending build.")
         for user_id, paths in self.replays.items():
             if user_id not in user_ids:
                 raise ValueError("Invalid replay owner.")
             for path, replays in paths.items():
-                if path != "/dossiers" and not (path.startswith("/dossiers/") and path.endswith("/refresh")):
+                if path not in ("/dossiers", "/batches") and not (path.startswith("/dossiers/") and path.endswith("/refresh")):
                     raise ValueError("Invalid replay path.")
                 for key, replay in replays.items():
+                    if not 1 <= len(key) <= 255:
+                        raise ValueError("Invalid replay key.")
+                    if isinstance(replay.response, BatchResponse):
+                        batch = self.batches.get(replay.response.batch_id)
+                        if path != "/batches" or not batch or batch.owner != user_id or set(replay.body) != {"domains", "budget_units"}:
+                            raise ValueError("Invalid batch replay.")
+                        body_domains = replay.body["domains"]
+                        if (not isinstance(body_domains, list) or any(not isinstance(item, str) for item in body_domains)
+                                or [normalized_domain(item) for item in body_domains] != batch.domains
+                                or type(replay.body["budget_units"]) is not int or replay.body["budget_units"] != batch.budget_units
+                                or [item.domain for item in replay.response.dossiers] != batch.domains):
+                            raise ValueError("Invalid batch replay body.")
+                        continue
+                    if path == "/batches":
+                        raise ValueError("Invalid batch replay response.")
                     dossier = self.dossiers.get(replay.response.domain)
                     if not 1 <= len(key) <= 255 or not dossier or replay.response.dossier_id != dossier.id:
                         raise ValueError("Invalid replay reference.")
                     if path == "/dossiers":
-                        if set(replay.body) != {"domain"} or normalized_domain(replay.body["domain"]) != dossier.domain:
+                        if (set(replay.body) != {"domain"} or not isinstance(replay.body["domain"], str)
+                                or normalized_domain(replay.body["domain"]) != dossier.domain):
                             raise ValueError("Invalid create replay body.")
                     elif replay.body or replay.response.state != "building":
                         raise ValueError("Invalid refresh replay.")

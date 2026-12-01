@@ -16,8 +16,8 @@ ATTEMPTS = ContextVar("provider_attempts", default=None)
 
 
 @contextmanager
-def track_attempts(call):
-    token = ATTEMPTS.set(call.attempts)
+def track_attempts(call, observer):
+    token = ATTEMPTS.set((call.attempts, observer))
     try:
         yield
     finally:
@@ -43,20 +43,24 @@ class RateLimitedTransport(httpx.AsyncBaseTransport):
         if lock is None:
             lock = asyncio.Lock()
             self.locks[identity] = lock
-        attempts = ATTEMPTS.get()
+        tracking = ATTEMPTS.get()
         async with lock:
             for index in range(4):
                 due = self.next_attempt.get(identity, 0)
                 if due > loop.time():
                     await asyncio.sleep(due - loop.time())
+                if tracking is not None:
+                    tracking[1](request.method, "send", None)
                 try:
                     response = await self.transport.handle_async_request(request)
                 except httpx.TransportError:
-                    if attempts is not None:
-                        attempts.append(None)
+                    if tracking is not None:
+                        tracking[0].append(None)
+                        tracking[1](request.method, "response", None)
                     raise
-                if attempts is not None:
-                    attempts.append(response.status_code)
+                if tracking is not None:
+                    tracking[0].append(response.status_code)
+                    tracking[1](request.method, "response", response.status_code)
                 if response.status_code != 429:
                     self.next_attempt.pop(identity, None)
                     return response

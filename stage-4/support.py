@@ -20,7 +20,10 @@ EXECUTIVE_PHRASES = {
     "cto": ("chief technology officer", "CTO"),
 }
 TITLES = tuple(EXECUTIVE_PHRASES)
-PROFILE_FIELDS = (*FIELDS, "executives")
+STAGE3_FIELDS = (*FIELDS, "executives")
+PROFILE_FIELDS = (*STAGE3_FIELDS, "investors")
+INVESTOR_PHRASES = ("investor", "investors", "led by", "backed by", "participated")
+INVESTOR_ENDINGS = {"Ventures", "Capital", "Partners", "Fund", "Investments", "Holdings", "Equity"}
 PERSON_FIELDS = {"ceo": PHRASES["ceo"], **EXECUTIVE_PHRASES}
 NEGATIONS = (
     "in talks to", "plans to", "planning to", "wants to", "expects to", "hopes to",
@@ -75,7 +78,11 @@ def whole_words(values):
     return rf"{LEFT}(?i:{alternatives(values)}){RIGHT}"
 
 
-STATEMENTS = {field: re.compile(whole_words(phrases)) for field, phrases in (PHRASES | EXECUTIVE_PHRASES).items()}
+STATEMENTS = {
+    field: re.compile(whole_words(phrases))
+    for field, phrases in (PHRASES | EXECUTIVE_PHRASES | {"investors": INVESTOR_PHRASES}).items()
+}
+ROUND_LEAD = re.compile(whole_words(("led by", "backed by")))
 NEGATED = re.compile(whole_words(NEGATIONS))
 ABBREVIATION_END = re.compile(rf"{LEFT}(?:{alternatives(s for s in SUFFIXES if s.endswith('.'))})$")
 
@@ -143,6 +150,21 @@ class Support:
         self.person_boundaries = {
             field: re.compile(whole_words((company, *phrases))) for field, phrases in PERSON_FIELDS.items()
         }
+        self.investor_boundaries = re.compile(whole_words((company, *INVESTOR_PHRASES)))
+
+    def investor_names(self, excerpt, found_amounts):
+        words = self.investor_boundaries.sub("|", excerpt)
+        found = {
+            match[0] for match in CEO_NAME.finditer(words)
+            if " " in match[0] and match[0].rsplit(" ", 1)[1] in INVESTOR_ENDINGS
+        }
+        if found_amounts:
+            for phrase in ROUND_LEAD.finditer(excerpt):
+                if excerpt[phrase.end():phrase.end() + 1] == " ":
+                    name = CEO_NAME.match(excerpt, phrase.end() + 1)
+                    if name:
+                        found.add(name[0])
+        return tuple(sorted(found))
 
     def statements(self, excerpt):
         if not excerpt or len(excerpt) > 500 or not self.company.search(excerpt) or NEGATED.search(excerpt):
@@ -166,7 +188,7 @@ class Support:
         for field in PERSON_FIELDS.keys() & stated:
             names = self.person_boundaries[field].sub("|", excerpt)
             values[field] = {m[0] for m in CEO_NAME.finditer(names) if m[0].count(" ") in (1, 2)}
-        if stated.intersection(("founded_year", "headcount_range", "funding_total")):
+        if stated.intersection(("founded_year", "headcount_range", "funding_total", "investors")):
             found_amounts = list(amounts(excerpt))
             numbers = list(plain_integers(excerpt, [span for span, _ in found_amounts]))
             if "founded_year" in stated:
@@ -178,4 +200,9 @@ class Support:
             if "funding_total" in stated:
                 values["funding_total"] = {number for _, number in found_amounts if number is not None}
 
-        return {field: next(iter(found)) for field, found in values.items() if len(found) == 1}
+        supported = {field: next(iter(found)) for field, found in values.items() if len(found) == 1}
+        if "investors" in stated:
+            names = self.investor_names(excerpt, found_amounts)
+            if names:
+                supported["investors"] = names
+        return supported

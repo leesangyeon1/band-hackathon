@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 import re
 from urllib.parse import urlsplit
 
+from lineage import url_host
 from state import day, instant, normalized_domain, unknown_fields
 from support import FIELDS, TITLES, Support, prose, sentences, squeeze
 
@@ -99,6 +100,72 @@ def citation(row):
     return {key: row[key] for key in ("url", "excerpt", "provider")}
 
 
+def candidate_member(row):
+    return row.get("title"), row["value"]
+
+
+def member_origins(field):
+    value = field["value"]
+    if value is None:
+        return {}
+    if isinstance(value, list):
+        identities = [
+            (member["title"], member["name"]) if isinstance(member, dict) else (None, member)
+            for member in value
+        ]
+    else:
+        identities = [(None, value)]
+    origins = {identity: set() for identity in identities}
+    for row in field.get("candidates", ()):
+        member = candidate_member(row)
+        if member in origins and row.get("origin"):
+            origins[member].add(row["origin"])
+    return origins
+
+
+def current_origins(field):
+    members = member_origins(field)
+    return {
+        "origins": sorted({origin for origins in members.values() for origin in origins}),
+        "corroborated": bool(members) and all(len(origins) >= 2 for origins in members.values()),
+    }
+
+
+def investor_dates(rows):
+    dates = {}
+    for row in rows:
+        if row["selected"]:
+            date = row.get("true_from")
+            name = row["value"]
+            current = dates.setdefault(name, date)
+            if date is not None and (current is None or date < current):
+                dates[name] = date
+    return dates
+
+
+def choose_investors(rows):
+    ordered = rank(rows)
+    supported = {}
+    authoritative = set()
+    for row in ordered:
+        origins = supported.setdefault(row["value"], set())
+        if row.get("origin"):
+            origins.add(row["origin"])
+        if row["kind"] in ("own", "filing"):
+            authoritative.add(row["value"])
+    members = sorted(name for name, origins in supported.items() if name in authoritative or len(origins) >= 2)
+    candidates = [{**row, "selected": row["value"] in members} for row in ordered]
+    dates = investor_dates(candidates)
+    return {
+        "value": members or None,
+        "status": "known" if members else "unknown",
+        "candidates": candidates,
+        "citations": [citation(row) for name in members for row in candidates if row["value"] == name],
+        "true_from": max(dates.values()) if dates and all(dates.values()) else None,
+        "learned_at": next((row["retrieved_at"] for row in candidates if row["selected"]), None),
+    }
+
+
 def select_profile(options):
     fields = unknown_fields()
     for field in FIELDS:
@@ -125,6 +192,10 @@ def select_profile(options):
             "true_from": max(rows[0]["true_from"] for rows in groups) if all(rows[0]["true_from"] for rows in groups) else None,
             "learned_at": groups[0][0]["retrieved_at"],
         }
+    fields["investors"] = choose_investors(options.get("investors", ()))
+    for field in fields.values():
+        field.update(current_origins(field))
+        field["corroborated_since"] = None
     return fields
 
 
@@ -167,10 +238,10 @@ class PageEvidence:
         self.domain = domain
         self.timestamp = timestamp
         self.support = Support(domain)
-        self.by_field = {field: {} for field in (*FIELDS, *TITLES)}
+        self.by_field = {field: {} for field in (*FIELDS, *TITLES, "investors")}
         self.pages = {}
 
-    def add(self, field, value, url, excerpt, provider, kind, published_at, true_from=None):
+    def add(self, field, value, url, excerpt, provider, kind, published_at, true_from=None, origin=None):
         key = url, value
         by_value = self.by_field[field]
         candidate = {
@@ -183,6 +254,7 @@ class PageEvidence:
             "retrieved_at": self.timestamp,
             "learned_at": self.timestamp,
             "true_from": true_from,
+            "origin": origin or url_host(url),
             "selected": False,
         }
         if field in TITLES:
@@ -190,17 +262,22 @@ class PageEvidence:
         previous = by_value.get(key)
         by_value[key] = rank((previous, candidate))[0] if previous is not None else candidate
 
-    def page(self, url, text, provider, *, legacy=False, recorded=None):
+    def page(self, url, text, provider, *, legacy=False, recorded=None, lineage=None, origins=None):
         if not isinstance(url, str) or not url or not isinstance(text, str):
             return
         kind, published, effective = page_metadata(self.domain, url, text, legacy=legacy, recorded=recorded or {})
+        origin = lineage.origin(self.domain, origins) if lineage else url_host(url)
+        if lineage:
+            kind = lineage.authority_kind(self.domain, kind)
         self.pages[url] = effective
         for line in prose(text):
             for sentence in sentences(line):
                 excerpt = squeeze(sentence)
                 for field, value in self.support.statements(excerpt).items():
                     if not legacy or field in FIELDS:
-                        self.add(field, value, url, excerpt, provider, kind, published, effective)
+                        values = value if field == "investors" else (value,)
+                        for supported in values:
+                            self.add(field, supported, url, excerpt, provider, kind, published, effective, origin)
 
     def claim(self, field, value, url, text, provider):
         if field not in FIELDS or not isinstance(url, str) or not url or not isinstance(text, str):
@@ -215,6 +292,12 @@ class PageEvidence:
 
     def needs_leadership(self):
         return any(not self.by_field[title] for title in TITLES)
+
+    def has_investors(self):
+        return bool(choose_investors(self.by_field["investors"].values())["value"])
+
+    def has_disagreement(self):
+        return any(len({value for _, value in self.by_field[name]}) > 1 for name in FIELDS)
 
     def fields(self):
         return select_profile({field: list(rows.values()) for field, rows in self.by_field.items()})

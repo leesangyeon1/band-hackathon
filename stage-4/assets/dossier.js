@@ -331,6 +331,16 @@ function executivePanel(field) {
       : el("p", { class: "empty-source" }, "No supporting executive sources yet."));
 }
 
+function investorPanel(field) {
+  if (!field) return null;
+  return el("section", { class: "executive-panel surface", "aria-label": "Investors" },
+    div("card-head", el("h2", {}, "Investors"), stateChip(field.status)),
+    field.value ? div("executive-grid", field.value.map((name) => div("executive-member",
+      el("h3", {}, name), field.candidates.filter((candidate) => candidate.selected && candidate.value === name)
+        .map((candidate) => quote(candidate, {})))))
+      : el("p", { class: "empty-source" }, "No investors meet the source requirements yet."));
+}
+
 function detailScreen(domainRoute) {
   const refresh = button("Refresh dossier", "primary", test("dossier-refresh"));
   const reload = button("Reload", "secondary", test("dossier-reload"));
@@ -376,7 +386,7 @@ function detailScreen(domainRoute) {
       reads.replaceChildren();
       const notice = data.state === "building" ? message("Research is running. Previously verified fields stay visible.", "loading")
         : data.state === "failed" ? message("The latest research attempt failed. You can refresh to try again.", "bad") : null;
-      content.replaceChildren(...[notice, dossierFields(data), executivePanel(data.fields.executives)].filter(Boolean));
+      content.replaceChildren(...[notice, dossierFields(data), executivePanel(data.fields.executives), investorPanel(data.fields.investors)].filter(Boolean));
       polling(data.state === "building");
     } catch (error) {
       if (sequence < received || handleSession(error)) return;
@@ -421,7 +431,8 @@ function candidateCard(name, candidate, index, withSelector = true) {
     quote(candidate, {}),
     div("source-dates", el("span", {}, kind),
       el("span", {}, candidate.published_at ? "Published " + date(candidate.published_at) : "Publication date unavailable"),
-      el("span", {}, "Retrieved " + date(candidate.retrieved_at))));
+      el("span", {}, "Retrieved " + date(candidate.retrieved_at)),
+      candidate.origin ? el("span", {}, "Origin " + candidate.origin) : null));
 }
 
 async function evidenceScreen(domainRoute) {
@@ -448,6 +459,13 @@ async function evidenceScreen(domainRoute) {
       }).filter(Boolean);
       groups.push(el("section", { class: "evidence-section surface" }, el("h2", {}, "Executives"),
         roles.length ? roles : el("p", { class: "empty-source" }, "No supporting executive candidates.")));
+    }
+    const investors = data.fields.investors;
+    if (investors) {
+      groups.push(el("section", { class: "evidence-section surface" }, el("h2", {}, "Investors"),
+        investors.candidates.length
+          ? investors.candidates.map((candidate, index) => candidateCard("investors", candidate, index, false))
+          : el("p", { class: "empty-source" }, "No investor candidates.")));
     }
     content.replaceChildren(...groups);
   } catch (error) {
