@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import json
 import os
+from pathlib import Path
 import re
 from secrets import token_urlsafe
 import sys
@@ -13,15 +14,18 @@ from uuid import uuid4
 from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
-from starlette.responses import JSONResponse, Response
-from starlette.routing import Route
+from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
 
+from candidates import migrate_snapshot
 from research import Build, web_router
 from state import Clock, Dossier, EMAIL, Export, Replay, Snapshot, User, hash_password, instant, normalized_domain, verify_password
 
 
 BEARER = re.compile(r"Bearer +([A-Za-z0-9_-]+)", re.IGNORECASE | re.ASCII)
 DECIMAL = re.compile(r"[0-9]+")
+ASSETS = Path(__file__).with_name("assets")
 
 
 class Json(JSONResponse):
@@ -321,6 +325,7 @@ async def import_state(request):
         raise invalid("Unrecognized dossier snapshot.")
     try:
         snapshot = Export.model_validate(data)
+        migrate_snapshot(snapshot.state)
     except (ValidationError, RecursionError, ValueError):
         raise invalid("Unrecognized or invalid dossier snapshot.") from None
     service.replace(snapshot.state)
@@ -373,9 +378,15 @@ def route_domain(request, *, refresh=False):
 async def detail_dossier(request):
     service = request.app.state.service
     domain = route_domain(request)
+    if wants_html(request):
+        domain_value(domain)
+        return await screen(request)
     service.owner(request)
     dossier = get_dossier(service, domain)
-    return Json(dossier.current(service.active_build(dossier.domain), detail=True))
+    return Json(
+        dossier.current(service.active_build(dossier.domain), detail=True),
+        headers={"Vary": "Accept"},
+    )
 
 
 async def refresh_dossier(request):
@@ -409,6 +420,36 @@ async def list_dossiers(request):
     return Json({"dossiers": rows[offset:offset + limit], "has_more": offset + limit < len(rows)})
 
 
+def wants_html(request):
+    for entry in request.headers.get("Accept", "").split(","):
+        media, *parameters = entry.split(";")
+        if media.strip().lower() != "text/html":
+            continue
+        for param in parameters:
+            key, _, value = param.partition("=")
+            if key.strip().lower() == "q":
+                try:
+                    return float(value) > 0
+                except ValueError:
+                    return False
+        return True
+    return False
+
+
+async def screen(request):
+    return FileResponse(ASSETS / "index.html", media_type="text/html; charset=utf-8", headers={"Vary": "Accept"})
+
+
+async def evidence_screen(request):
+    domain = request.path_params["domain"]
+    if "/" in domain:
+        raw = request.scope.get("raw_path", b"").removeprefix(b"/dossiers/").removesuffix(b"/evidence")
+        if not raw or b"/" in raw:
+            raise not_found()
+    domain_value(domain)
+    return await screen(request)
+
+
 def create_app():
     @asynccontextmanager
     async def lifespan(app):
@@ -419,6 +460,10 @@ def create_app():
 
     app = Starlette(
         routes=[
+            Route("/", screen),
+            Route("/login", screen),
+            Route("/signup", screen),
+            Route("/contested", screen),
             Route("/health", health),
             Route("/_test/reset", reset, methods=["POST"]),
             Route("/_test/clock", advance_clock, methods=["POST"]),
@@ -429,7 +474,9 @@ def create_app():
             Route("/dossiers", list_dossiers),
             Route("/dossiers", create_dossier, methods=["POST"]),
             Route("/dossiers/{domain:path}/refresh", refresh_dossier, methods=["POST"]),
+            Route("/dossiers/{domain:path}/evidence", evidence_screen),
             Route("/dossiers/{domain:path}", detail_dossier),
+            Mount("/assets", app=StaticFiles(directory=ASSETS)),
         ],
         exception_handlers={ApiError: api_error, HTTPException: http_error},
         lifespan=lifespan,

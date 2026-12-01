@@ -2,19 +2,21 @@
 
 import asyncio
 import os
-import re
 from urllib.parse import urlsplit
 
 from pydantic_core import to_jsonable_python
-from web_router import AsyncWebRouter, BudgetExceededError, ConfigurationError, ExtractFailedError, WebRouterError
+from web_router import BudgetExceededError, ConfigurationError, ExtractFailedError, WebRouterError
 
+from candidates import PageEvidence, named_claims
+from provider import NimbleRouter, track_attempts
 from state import BuildRecord, ResearchCall
-from support import Evidence, FIELDS
+from support import FIELDS
 
 
 PROVIDER = "nimble"
 BUDGET = 80
 RESEARCH_COST = 25
+RENDER_COST = 3
 SEARCH_COST = {"lite": 1, "fast": 5, "deep": 15}
 TOPICS = {
     "legal_name": "legal name company registry registered entity",
@@ -50,12 +52,7 @@ def is_live_provider():
 
 
 def web_router():
-    return AsyncWebRouter(
-        PROVIDER,
-        provider_config={PROVIDER: {"timeout": 60 if is_live_provider() else 8, "max_retries": 0}},
-        hop_timeout=False,
-        timeout_cooldown=False,
-    )
+    return NimbleRouter(live=is_live_provider())
 
 
 def source_key(url):
@@ -86,16 +83,6 @@ def response_payload(response):
     return response.model_dump(mode="json")
 
 
-def dictionary(value):
-    return value if isinstance(value, dict) else {}
-
-
-def citations(value):
-    if isinstance(value, dict):
-        return [value]
-    return value if isinstance(value, list) else []
-
-
 class Build:
     def __init__(self, router, domain, timestamp, received):
         self.router = router
@@ -103,14 +90,13 @@ class Build:
         self.timestamp = timestamp
         self.deadline = received + 292
         self.live = is_live_provider()
-        self.evidence = Evidence(domain)
+        self.evidence = PageEvidence(domain, timestamp)
+        self.company_name = domain.split(".")[0].replace("-", " ")
         self.calls = []
         self.spent = 0
         self.reserved = 0
         self.answered = False
         self.extracted = set()
-        self.full_pages = set()
-        self.snippets = {}
 
     @property
     def remaining(self):
@@ -120,7 +106,7 @@ class Build:
         left = self.deadline - asyncio.get_running_loop().time()
         if self.live and left < 30:
             return 0
-        return max(0, min(55 if self.live else 8, left))
+        return max(0, left)
 
     def begin(self, operation, target, units, depth=None):
         seconds = self.call_timeout()
@@ -162,8 +148,9 @@ class Build:
             return None
         try:
             # Apply a transport timeout without WebRouter's latency-estimate admission rule.
-            async with asyncio.timeout(seconds):
-                result = await self.router.search(query, max_results=10, search_depth=depth, data_apis=False)
+            with track_attempts(call):
+                async with asyncio.timeout(seconds):
+                    result = await self.router.search(query, max_results=10, search_depth=depth, data_apis=False)
         except (WebRouterError, TimeoutError) as error:
             self.error(call, units, error)
             return None
@@ -171,16 +158,19 @@ class Build:
         return result.results
 
     async def extract(self, url):
-        call, seconds = self.begin("extract", url, 1)
+        call, seconds = self.begin("extract", url, RENDER_COST)
         if call is None:
             return None
         try:
-            async with asyncio.timeout(seconds):
-                result = await self.router.extract(url, format="markdown", data_apis=False)
+            with track_attempts(call):
+                async with asyncio.timeout(seconds):
+                    result = await self.router.extract(
+                        url, format="markdown", provider_options={"render": True}, data_apis=False
+                    )
         except (WebRouterError, TimeoutError) as error:
-            self.error(call, 1, error)
+            self.error(call, RENDER_COST, error)
             return None
-        self.end(call, 1, "answered", payload=response_payload(result))
+        self.end(call, RENDER_COST, "answered", payload=response_payload(result))
         return result.documents
 
     async def research(self):
@@ -189,8 +179,9 @@ class Build:
         if call is None:
             return
         try:
-            async with asyncio.timeout(seconds):
-                job = await self.router.submit_research(query, output_schema=CLAIM_SCHEMA)
+            with track_attempts(call):
+                async with asyncio.timeout(seconds):
+                    job = await self.router.submit_research(query, output_schema=CLAIM_SCHEMA)
         except (WebRouterError, TimeoutError) as error:
             self.error(call, RESEARCH_COST, error)
             return
@@ -198,103 +189,53 @@ class Build:
         if not self.live:
             job.poll_interval = 0.2
             job.poll_max_interval = 0.8
-        seconds = self.deadline - asyncio.get_running_loop().time()
+        seconds = max(0, self.deadline - asyncio.get_running_loop().time())
         try:
-            answer = await job.aresult(timeout=seconds if self.live else min(seconds, 12))
+            with track_attempts(call):
+                answer = await job.aresult(timeout=seconds if self.live else min(seconds, 25))
         except (WebRouterError, TimeoutError) as error:
             call.response["result_status"] = "unavailable"
             call.response["result_http_status"] = getattr(error, "status_code", None)
             return
         call.status = "answered"
         call.response["result"] = response_payload(answer)
-        self.research_claims(answer)
+        claims = named_claims(answer.raw, answer.structured)
+        return [url for _, _, url, _ in claims] + [citation.url for citation in answer.citations]
 
-    def research_claims(self, answer):
-        fields = dictionary(answer.structured)
-        fields = dictionary(fields.get("fields")) or fields
-        for field in FIELDS:
-            entry = dictionary(fields.get(field))
-            for citation in citations(entry.get("citation")) + citations(entry.get("citations")):
-                if isinstance(citation, dict):
-                    self.evidence.claim(field, entry.get("value"), citation.get("url"), citation.get("excerpt"), PROVIDER)
-        for raw in answer.raw or []:
-            claims = dictionary(dictionary(raw).get("output")).get("trust")
-            for claim in dictionary(claims).get("claims") or []:
-                claim = dictionary(claim)
-                path = claim.get("path")
-                if not isinstance(path, str):
-                    continue
-                field = next((part for part in re.findall(r"[a-z_]+", path) if part in FIELDS), None)
-                if field is None:
-                    continue
-                value = fields.get(field)
-                if isinstance(value, dict):
-                    value = value.get("value")
-                for citation in citations(claim.get("citations")):
-                    if not isinstance(citation, dict):
-                        continue
-                    for excerpt in citation.get("excerpts") or []:
-                        self.evidence.claim(field, value, citation.get("url"), excerpt, PROVIDER)
-
-    def discover(self, results, *, full=False):
-        urls = {}
-        for page in results:
-            key = source_key(page.url)
-            if key is None:
-                continue
-            if full and page.content:
-                self.full_pages.add(key)
-                self.evidence.page(page.url, page.content, PROVIDER)
-            elif page.content:
-                self.snippets.setdefault(key, {})[(page.url, page.content)] = None
-            if key not in self.extracted and key not in self.full_pages:
-                urls.setdefault(key, page.url)
-        return list(urls.items())
-
-    async def gather_pages(self, items, limit):
-        selected = [(key, url) for key, url in items if key not in self.extracted][:max(0, limit)]
+    async def gather_pages(self, urls, *, reserve=0):
+        candidates = {}
+        for url in urls:
+            key = source_key(url)
+            if key is not None and key not in self.extracted:
+                candidates.setdefault(key, url)
+        limit = max(0, (self.remaining - reserve) // RENDER_COST)
+        selected = list(candidates.items())[:limit]
         self.extracted.update(key for key, _ in selected)
         groups = await asyncio.gather(*(self.extract(url) for _, url in selected))
-        for (requested_key, _), group in zip(selected, groups, strict=True):
+        for group in groups:
             for page in group or ():
-                if not page.content:
-                    continue
-                self.full_pages.add(requested_key)
-                self.full_pages.add(source_key(page.url))
+                self.extracted.add(source_key(page.url))
                 self.evidence.page(page.url, page.content, PROVIDER)
-
-    def use_unavailable_page_snippets(self):
-        for key, results in self.snippets.items():
-            if key not in self.full_pages:
-                for url, text in results:
-                    self.evidence.page(url, text, PROVIDER)
 
     async def gather(self):
         initial = await self.search(self.domain, "lite")
         if initial is None:
             initial = await self.search(self.domain, "fast")
-        pages = self.discover(initial or [])
-        await self.gather_pages(pages, min(3, self.remaining))
-        if self.evidence.missing():
-            await self.gather_pages(pages, self.remaining)
-        if not self.evidence.missing():
-            return
-
-        targeted = await asyncio.gather(*(
-            self.search(f"{self.domain} {TOPICS[field]}", "lite") for field in self.evidence.missing()
-        ))
-        pages = self.discover(round_robin([result or [] for result in targeted]))
-        await self.gather_pages(pages, min(6, self.remaining - RESEARCH_COST))
-        if self.evidence.missing():
-            await self.gather_pages(pages, self.remaining - RESEARCH_COST)
-        self.use_unavailable_page_snippets()
-        if not self.evidence.missing():
-            return
-
-        await self.research()
-        if self.evidence.missing():
-            fallback = await self.search(f"{self.domain} company profile and business background", "deep")
-            self.discover(fallback or [], full=True)
+        profile = await self.search(f"{self.domain} {self.company_name} company profile", "lite")
+        discovery = [page.url for page in round_robin([initial or [], profile or []])]
+        reserve = RESEARCH_COST + RENDER_COST
+        await self.gather_pages(discovery, reserve=reserve)
+        if self.evidence.missing() and self.remaining > reserve:
+            targeted = await asyncio.gather(*(
+                self.search(f"{self.domain} {self.company_name} {TOPICS[field]}", "lite")
+                for field in self.evidence.missing()
+            ))
+            discovery.extend(page.url for page in round_robin([result or [] for result in targeted]))
+            await self.gather_pages(discovery, reserve=reserve)
+        if self.remaining >= reserve:
+            references = await self.research()
+            await self.gather_pages(references or [])
+        await self.gather_pages(discovery)
 
     async def run(self):
         if self.router is not None:

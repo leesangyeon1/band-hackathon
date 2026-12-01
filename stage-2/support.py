@@ -1,6 +1,5 @@
 """The Stage 1 Appendix A support and citation rules."""
 
-from collections import defaultdict
 from decimal import Decimal, localcontext
 
 import regex as re
@@ -125,10 +124,6 @@ def plain_integers(excerpt, taken):
             yield match[0], int(match[0].replace(",", ""))
 
 
-def unknown_fields():
-    return {field: {"value": None, "status": "unknown", "citations": []} for field in FIELDS}
-
-
 class Support:
     def __init__(self, domain):
         company = domain.split(".")[0].replace("-", " ")
@@ -174,42 +169,3 @@ class Support:
                 values["funding_total"] = {number for _, number in found_amounts if number is not None}
 
         return {field: next(iter(found)) for field, found in values.items() if len(found) == 1}
-
-
-class Evidence:
-    def __init__(self, domain):
-        self.support = Support(domain)
-        self.citations = {field: defaultdict(list) for field in FIELDS}
-
-    def add(self, field, value, citation):
-        existing = self.citations[field][value]
-        if citation not in existing:
-            existing.append(citation)
-
-    def page(self, url, text, provider):
-        if not url or not isinstance(text, str):
-            return
-        for line in prose(text):
-            for sentence in sentences(line):
-                excerpt = squeeze(sentence)
-                for field, value in self.support.statements(excerpt).items():
-                    self.add(field, value, {"url": url, "excerpt": excerpt, "provider": provider})
-
-    def claim(self, field, value, url, excerpt, provider):
-        if field not in self.citations or not isinstance(url, str) or not url or not isinstance(excerpt, str):
-            return
-        excerpt = squeeze(excerpt)
-        supported = self.support.statements(excerpt).get(field)
-        if supported is not None and type(value) is type(supported) and value == supported:
-            self.add(field, value, {"url": url, "excerpt": excerpt, "provider": provider})
-
-    def missing(self):
-        return [field for field, options in self.citations.items() if not options]
-
-    def fields(self):
-        fields = unknown_fields()
-        for field, options in self.citations.items():
-            if options:
-                value = max(options, key=lambda key: len({item["url"] for item in options[key]}))
-                fields[field] = {"value": value, "status": "known", "citations": options[value]}
-        return fields

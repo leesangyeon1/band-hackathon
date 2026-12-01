@@ -9,7 +9,7 @@ import re
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, model_validator
 
-from support import FIELDS, HEADCOUNTS, unknown_fields
+from support import FIELDS, HEADCOUNTS
 
 
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -23,6 +23,13 @@ IDENTIFIER = Annotated[str, StringConstraints(min_length=1, max_length=64)]
 TOKEN = re.compile(r"[A-Za-z0-9_-]+")
 PASSWORD_HASH = re.compile(r"[0-9a-f]{32}:[0-9a-f]{64}")
 COUNTS = {name for _, name in HEADCOUNTS} | {"10001+"}
+
+
+def unknown_fields():
+    return {
+        name: {"value": None, "status": "unknown", "citations": [], "candidates": []}
+        for name in FIELDS
+    }
 
 
 def valid_hostname(domain):
@@ -97,7 +104,22 @@ class User(SnapshotModel):
 class Citation(SnapshotModel):
     url: Annotated[str, StringConstraints(min_length=1)]
     excerpt: Annotated[str, StringConstraints(min_length=1, max_length=500)]
-    provider: Literal["nimble", "tavily"]
+    provider: Literal["nimble", "tavily", "kernel", "browserbase"]
+
+
+class Candidate(Citation):
+    value: str | int
+    kind: Literal["own", "filing", "news", "aggregator"] | None
+    published_at: str | None
+    retrieved_at: str
+    selected: bool
+
+    @model_validator(mode="after")
+    def check_dates(self):
+        instant(self.retrieved_at)
+        if self.published_at is not None:
+            instant(self.published_at)
+        return self
 
 
 class ResearchCall(SnapshotModel):
@@ -109,20 +131,30 @@ class ResearchCall(SnapshotModel):
     units: Annotated[int, Field(ge=0, le=80)] = 0
     http_status: int | None = None
     response: JsonValue = None
+    attempts: list[int | None] = Field(default_factory=list)
 
 
 class DossierField(SnapshotModel):
     value: str | int | None
-    status: Literal["known", "unknown"]
+    status: Literal["known", "contested", "unknown"]
     citations: list[Citation]
+    candidates: list[Candidate] | None = None
 
     @model_validator(mode="after")
     def consistent_answer(self):
         if self.value is None:
-            if self.status != "unknown" or self.citations:
+            if self.status != "unknown" or self.citations or self.candidates:
                 raise ValueError("Invalid unknown field.")
-        elif self.status != "known" or not self.citations:
+        elif self.status == "unknown" or not self.citations:
             raise ValueError("Known field requires evidence.")
+        if self.candidates is None and self.status == "contested":
+            raise ValueError("Contested field requires candidates.")
+        if self.candidates is not None and self.value is not None:
+            selected = [item for item in self.candidates if item.selected]
+            distinct = {item.value for item in self.candidates}
+            state = "contested" if len(distinct) > 1 else "known"
+            if len(selected) != 1 or selected[0] != self.candidates[0] or selected[0].value != self.value or state != self.status:
+                raise ValueError("Candidate selection is inconsistent.")
         return self
 
 
@@ -176,7 +208,10 @@ class Dossier(SnapshotModel):
         response["researched_at"] = ready.time if ready else None
         response["spent_units"] = sum(build.spent_units for build in self.builds) + (active.spent if active else 0)
         if detail:
-            response["fields"] = {name: field.model_dump() for name, field in ready.fields.items()} if ready else unknown_fields()
+            response["fields"] = (
+                {name: field.model_dump() for name, field in ready.fields.items()}
+                if ready else unknown_fields()
+            )
         else:
             response["legal_name"] = ready.fields["legal_name"].value if ready else None
         return response
