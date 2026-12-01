@@ -18,9 +18,11 @@ from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from candidates import migrate_snapshot
 from research import Build, web_router
-from state import Clock, Dossier, EMAIL, Export, Replay, Snapshot, User, hash_password, instant, normalized_domain, verify_password
+from state import Clock, Dossier, EMAIL, Export, Replay, Snapshot, User, day, hash_password, instant, normalized_domain, verify_password
+from storage import Storage
+from timeline import effective_values, historical_dossier, migrate_snapshot, ready_at, record_completed
+from support import PROFILE_FIELDS
 
 
 BEARER = re.compile(r"Bearer +([A-Za-z0-9_-]+)", re.IGNORECASE | re.ASCII)
@@ -144,8 +146,10 @@ def idempotency(request):
 
 class Service:
     def __init__(self):
-        self.data = Snapshot.empty()
+        self.storage = Storage()
+        self.data, clock = self.storage.load()
         self.clock = Clock()
+        self.clock.fixed = clock
         self.active = {}
         self.passwords = ThreadPoolExecutor(max_workers=4, thread_name_prefix="password")
         self.router = web_router() if os.environ.get("NIMBLE_API_KEY") else None
@@ -153,14 +157,22 @@ class Service:
     async def password_work(self, operation, *args):
         return await asyncio.get_running_loop().run_in_executor(self.passwords, operation, *args)
 
-    def replace(self, data):
+    def save(self):
+        self.storage.save(self.data, self.clock.fixed)
+
+    def cancel_builds(self):
         # Request transactions have no await points once they start mutating state.
         tasks = [task for _, task in self.active.values()]
         self.active.clear()
-        self.data = data
         for task in tasks:
             task.cancel()
         return tasks
+
+    def replace(self, data, clock):
+        self.storage.save(data, clock)
+        self.cancel_builds()
+        self.data = data
+        self.clock.fixed = clock
 
     def owner(self, request):
         bearer = BEARER.fullmatch(request.headers.get("Authorization", ""))
@@ -172,6 +184,7 @@ class Service:
     def session(self, user, status):
         token = token_urlsafe(32)
         self.data.tokens[token] = user.id
+        self.save()
         return Json({"user_id": user.id, "display_name": user.display_name, "token": token}, status_code=status)
 
     def existing_replay(self, owner, path, key, body):
@@ -185,6 +198,7 @@ class Service:
     def remember(self, owner, path, key, body, response):
         by_path = self.data.replays.setdefault(owner, {}).setdefault(path, {})
         by_path[key] = Replay(body=body, response=response)
+        self.save()
 
     def active_build(self, domain):
         entry = self.active.get(domain)
@@ -201,15 +215,17 @@ class Service:
         record = await build.run()
         # A reset/import may replace the dossier while a provider call is waiting.
         if self.active_build(dossier.domain) is build:
-            dossier.builds.append(record)
+            record_completed(self.data, dossier, record)
+            self.save()
             self.active.pop(dossier.domain)
 
     async def close(self):
-        tasks = self.replace(Snapshot.empty())
+        tasks = self.cancel_builds()
         await asyncio.gather(*tasks, return_exceptions=True)
         if self.router is not None:
             await self.router.aclose()
         self.passwords.shutdown(wait=True)
+        self.storage.close()
 
 
 class RequestTime:
@@ -296,8 +312,7 @@ async def reset(request):
         email: User(id=user_id, email=email, password_hash=digest, display_name=display_name)
         for (email, (user_id, _, display_name)), digest in zip(seeds.items(), hashes, strict=True)
     })
-    service.replace(data)
-    service.clock.fixed = timestamp
+    service.replace(data, timestamp)
     return Response(status_code=204)
 
 
@@ -309,12 +324,13 @@ async def advance_clock(request):
         service.clock.advance(timestamp)
     except ValueError as error:
         raise invalid(str(error)) from None
+    service.save()
     return Response(status_code=204)
 
 
 async def export_state(request):
     service = request.app.state.service
-    snapshot = {"track": "dossier", "format_version": 1, "state": service.data.model_dump(mode="json")}
+    snapshot = {"track": "dossier", "format_version": 1, "state": service.data.model_dump(mode="json", by_alias=True)}
     return Json(snapshot, headers={"Cache-Control": "no-store"})
 
 
@@ -328,7 +344,7 @@ async def import_state(request):
         migrate_snapshot(snapshot.state)
     except (ValidationError, RecursionError, ValueError):
         raise invalid("Unrecognized or invalid dossier snapshot.") from None
-    service.replace(snapshot.state)
+    service.replace(snapshot.state, service.clock.fixed)
     return Response(status_code=204)
 
 
@@ -364,12 +380,12 @@ def get_dossier(service, path_domain):
     return dossier
 
 
-def route_domain(request, *, refresh=False):
+def route_domain(request, *, suffix=""):
     domain = request.path_params["domain"]
     if "/" in domain:
         raw = request.scope.get("raw_path", b"").removeprefix(b"/dossiers/")
-        if refresh:
-            raw = raw.removesuffix(b"/refresh")
+        if suffix:
+            raw = raw.removesuffix(suffix.encode("ascii"))
         if not raw or b"/" in raw:
             raise not_found()
     return domain
@@ -382,7 +398,14 @@ async def detail_dossier(request):
         domain_value(domain)
         return await screen(request)
     service.owner(request)
+    as_of = request.query_params.get("as_of")
+    at = query_time(as_of)[0] if as_of is not None else None
     dossier = get_dossier(service, domain)
+    if at is not None:
+        record = ready_at(dossier, at)
+        if record is None:
+            raise not_found()
+        return Json(historical_dossier(dossier, record, at), headers={"Vary": "Accept"})
     return Json(
         dossier.current(service.active_build(dossier.domain), detail=True),
         headers={"Vary": "Accept"},
@@ -391,7 +414,7 @@ async def detail_dossier(request):
 
 async def refresh_dossier(request):
     service = request.app.state.service
-    domain = route_domain(request, refresh=True)
+    domain = route_domain(request, suffix="/refresh")
     owner = service.owner(request)
     key = idempotency(request)
     # The decoded path preserves domain spelling before domain normalization.
@@ -404,6 +427,50 @@ async def refresh_dossier(request):
     response = dossier.summary(service.active_build(dossier.domain))
     service.remember(owner, path, key, {}, response)
     return Json(response, status_code=202)
+
+
+def query_time(value):
+    try:
+        return instant(value)
+    except ValueError as error:
+        raise invalid(str(error)) from None
+
+
+async def dossier_values(request):
+    service = request.app.state.service
+    domain = route_domain(request, suffix="/values")
+    service.owner(request)
+    try:
+        date = day(request.query_params.get("true_at")).isoformat()
+    except ValueError as error:
+        raise invalid(str(error)) from None
+    at, label = query_time(request.query_params.get("as_of", service.clock.now()))
+    dossier = get_dossier(service, domain)
+    if ready_at(dossier, at) is None:
+        raise not_found()
+    return Json({"domain": dossier.domain, "true_at": date, "as_of": label, "fields": effective_values(dossier, date, at)})
+
+
+async def dossier_history(request):
+    service = request.app.state.service
+    domain = route_domain(request, suffix="/history")
+    service.owner(request)
+    dossier = get_dossier(service, domain)
+    return Json({"domain": dossier.domain, "fields": {
+        field: [entry.model_dump() for entry in dossier.history[field]] for field in PROFILE_FIELDS
+    }})
+
+
+async def changes_feed(request):
+    service = request.app.state.service
+    service.owner(request)
+    since = query_integer(request, "since", 0, 0)
+    limit = query_integer(request, "limit", 50, 1, 200)
+    page = service.data.changes[since:since + limit]
+    return Json({
+        "changes": [entry.model_dump(by_alias=True) for entry in page],
+        "has_more": since + limit < len(service.data.changes),
+    })
 
 
 async def list_dossiers(request):
@@ -471,10 +538,13 @@ def create_app():
             Route("/_test/import", import_state, methods=["POST"]),
             Route("/auth/signup", signup, methods=["POST"]),
             Route("/auth/login", login, methods=["POST"]),
+            Route("/changes", changes_feed),
             Route("/dossiers", list_dossiers),
             Route("/dossiers", create_dossier, methods=["POST"]),
             Route("/dossiers/{domain:path}/refresh", refresh_dossier, methods=["POST"]),
             Route("/dossiers/{domain:path}/evidence", evidence_screen),
+            Route("/dossiers/{domain:path}/history", dossier_history),
+            Route("/dossiers/{domain:path}/values", dossier_values),
             Route("/dossiers/{domain:path}", detail_dossier),
             Mount("/assets", app=StaticFiles(directory=ASSETS)),
         ],

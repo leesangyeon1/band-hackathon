@@ -25,6 +25,7 @@ TOPICS = {
     "founded_year": "founded founding company history",
     "headcount_range": "employees headcount staff",
     "funding_total": "total funding equity investment raised",
+    "executives": "executive leadership chief financial operating technology officer CFO COO CTO",
 }
 CLAIM_SCHEMA = {
     "type": "object",
@@ -225,10 +226,13 @@ class Build:
         discovery = [page.url for page in round_robin([initial or [], profile or []])]
         reserve = RESEARCH_COST + RENDER_COST
         await self.gather_pages(discovery, reserve=reserve)
-        if self.evidence.missing() and self.remaining > reserve:
+        missing = self.evidence.missing()
+        if self.evidence.needs_leadership():
+            missing.append("executives")
+        if missing and self.remaining > reserve:
             targeted = await asyncio.gather(*(
                 self.search(f"{self.domain} {self.company_name} {TOPICS[field]}", "lite")
-                for field in self.evidence.missing()
+                for field in missing
             ))
             discovery.extend(page.url for page in round_robin([result or [] for result in targeted]))
             await self.gather_pages(discovery, reserve=reserve)
@@ -240,10 +244,12 @@ class Build:
     async def run(self):
         if self.router is not None:
             await self.gather()
+        fields = self.evidence.fields() if self.answered else None
         return BuildRecord(
             time=self.timestamp,
             outcome="ready" if self.answered else "failed",
             spent_units=self.spent,
             calls=self.calls,
-            fields=self.evidence.fields() if self.answered else None,
+            fields=fields,
+            versions=self.evidence.versions(fields) if fields is not None else [],
         )

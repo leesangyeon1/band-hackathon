@@ -14,6 +14,14 @@ PHRASES = {
     "funding_total": ("raised", "funding", "invested", "investment"),
 }
 FIELDS = tuple(PHRASES)
+EXECUTIVE_PHRASES = {
+    "cfo": ("chief financial officer", "CFO"),
+    "coo": ("chief operating officer", "COO"),
+    "cto": ("chief technology officer", "CTO"),
+}
+TITLES = tuple(EXECUTIVE_PHRASES)
+PROFILE_FIELDS = (*FIELDS, "executives")
+PERSON_FIELDS = {"ceo": PHRASES["ceo"], **EXECUTIVE_PHRASES}
 NEGATIONS = (
     "in talks to", "plans to", "planning to", "wants to", "expects to", "hopes to",
     "aims to", "seeking", "could", "would", "might", "reportedly", "rumoured",
@@ -67,7 +75,7 @@ def whole_words(values):
     return rf"{LEFT}(?i:{alternatives(values)}){RIGHT}"
 
 
-STATEMENTS = {field: re.compile(whole_words(phrases)) for field, phrases in PHRASES.items()}
+STATEMENTS = {field: re.compile(whole_words(phrases)) for field, phrases in (PHRASES | EXECUTIVE_PHRASES).items()}
 NEGATED = re.compile(whole_words(NEGATIONS))
 ABBREVIATION_END = re.compile(rf"{LEFT}(?:{alternatives(s for s in SUFFIXES if s.endswith('.'))})$")
 
@@ -132,7 +140,9 @@ class Support:
             self.company.pattern
             + rf"(?: (?:{CAPITALIZED}|{UPPERCASE}))*?,? (?:{alternatives(SUFFIXES)}){RIGHT}"
         )
-        self.ceo_boundaries = re.compile(whole_words((company, *PHRASES["ceo"])))
+        self.person_boundaries = {
+            field: re.compile(whole_words((company, *phrases))) for field, phrases in PERSON_FIELDS.items()
+        }
 
     def statements(self, excerpt):
         if not excerpt or len(excerpt) > 500 or not self.company.search(excerpt) or NEGATED.search(excerpt):
@@ -153,9 +163,9 @@ class Support:
                     if city:
                         cities.add(city[0])
             values["hq_city"] = cities
-        if "ceo" in stated:
-            names = self.ceo_boundaries.sub("|", excerpt)
-            values["ceo"] = {m[0] for m in CEO_NAME.finditer(names) if m[0].count(" ") in (1, 2)}
+        for field in PERSON_FIELDS.keys() & stated:
+            names = self.person_boundaries[field].sub("|", excerpt)
+            values[field] = {m[0] for m in CEO_NAME.finditer(names) if m[0].count(" ") in (1, 2)}
         if stated.intersection(("founded_year", "headcount_range", "funding_total")):
             found_amounts = list(amounts(excerpt))
             numbers = list(plain_integers(excerpt, [span for span, _ in found_amounts]))

@@ -1,6 +1,6 @@
 """State that survives a snapshot, separate from active tasks and the test clock."""
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from hashlib import scrypt
 from hmac import compare_digest
 from secrets import token_bytes
@@ -9,7 +9,7 @@ import re
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, model_validator
 
-from support import FIELDS, HEADCOUNTS
+from support import FIELDS, HEADCOUNTS, PROFILE_FIELDS
 
 
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -23,12 +23,13 @@ IDENTIFIER = Annotated[str, StringConstraints(min_length=1, max_length=64)]
 TOKEN = re.compile(r"[A-Za-z0-9_-]+")
 PASSWORD_HASH = re.compile(r"[0-9a-f]{32}:[0-9a-f]{64}")
 COUNTS = {name for _, name in HEADCOUNTS} | {"10001+"}
+ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 def unknown_fields():
     return {
-        name: {"value": None, "status": "unknown", "citations": [], "candidates": []}
-        for name in FIELDS
+        name: {"value": None, "status": "unknown", "citations": [], "candidates": [], "true_from": None, "learned_at": None}
+        for name in PROFILE_FIELDS
     }
 
 
@@ -54,6 +55,12 @@ def instant(value):
     stamp = datetime.fromisoformat(canonical + offset)
     fraction = fraction or ""
     return (stamp, fraction[1:].rstrip("0")), canonical + fraction + offset
+
+
+def day(value):
+    if not isinstance(value, str) or not ISO_DATE.fullmatch(value):
+        raise ValueError("Use a YYYY-MM-DD date.")
+    return date.fromisoformat(value)
 
 
 class Clock:
@@ -113,13 +120,72 @@ class Candidate(Citation):
     published_at: str | None
     retrieved_at: str
     selected: bool
+    title: Literal["cfo", "coo", "cto"] | None = None
+    true_from: str | None = None
+    learned_at: str | None = None
 
     @model_validator(mode="after")
     def check_dates(self):
         instant(self.retrieved_at)
         if self.published_at is not None:
             instant(self.published_at)
+        if self.learned_at is not None:
+            instant(self.learned_at)
+        if self.true_from is not None:
+            day(self.true_from)
         return self
+
+
+class Executive(SnapshotModel):
+    title: Literal["cfo", "coo", "cto"]
+    name: str
+
+
+SelectedValue = str | int | list[Executive] | None
+
+
+class PageVersion(SnapshotModel):
+    url: str
+    true_from: str | None
+    candidates: dict[str, list[Candidate]]
+
+    @model_validator(mode="after")
+    def check_version(self):
+        if self.true_from is not None:
+            day(self.true_from)
+        if not self.url or not set(self.candidates) <= set(PROFILE_FIELDS):
+            raise ValueError("Invalid page version.")
+        if any(candidate.url != self.url for rows in self.candidates.values() for candidate in rows):
+            raise ValueError("Candidate must belong to the page version.")
+        return self
+
+
+class HistoryEntry(SnapshotModel):
+    type: Literal["initial", "change", "correction"]
+    value: SelectedValue
+    true_from: str | None
+    learned_at: str
+    citations: list[Citation]
+
+    @model_validator(mode="after")
+    def check_entry(self):
+        instant(self.learned_at)
+        if self.true_from is not None:
+            day(self.true_from)
+        if self.value is None and (self.true_from or self.citations or self.type == "initial"):
+            raise ValueError("Invalid history entry for an unknown value.")
+        return self
+
+
+class Change(SnapshotModel):
+    seq: Annotated[int, Field(ge=1)]
+    domain: str
+    field: str
+    type: Literal["change", "correction"]
+    previous: SelectedValue = Field(alias="from")
+    to: SelectedValue
+    true_from: str | None
+    learned_at: str
 
 
 class ResearchCall(SnapshotModel):
@@ -135,27 +201,37 @@ class ResearchCall(SnapshotModel):
 
 
 class DossierField(SnapshotModel):
-    value: str | int | None
+    value: SelectedValue
     status: Literal["known", "contested", "unknown"]
     citations: list[Citation]
     candidates: list[Candidate] | None = None
+    true_from: str | None = None
+    learned_at: str | None = None
 
     @model_validator(mode="after")
     def consistent_answer(self):
+        if self.true_from is not None:
+            day(self.true_from)
+        if self.learned_at is not None:
+            instant(self.learned_at)
         if self.value is None:
-            if self.status != "unknown" or self.citations or self.candidates:
+            if self.status != "unknown" or self.citations or self.candidates or self.true_from or self.learned_at:
                 raise ValueError("Invalid unknown field.")
         elif self.status == "unknown" or not self.citations:
             raise ValueError("Known field requires evidence.")
         if self.candidates is None and self.status == "contested":
             raise ValueError("Contested field requires candidates.")
-        if self.candidates is not None and self.value is not None:
+        if self.candidates is not None and self.value is not None and not isinstance(self.value, list):
             selected = [item for item in self.candidates if item.selected]
             distinct = {item.value for item in self.candidates}
             state = "contested" if len(distinct) > 1 else "known"
             if len(selected) != 1 or selected[0] != self.candidates[0] or selected[0].value != self.value or state != self.status:
                 raise ValueError("Candidate selection is inconsistent.")
         return self
+
+    def public(self):
+        omit_title = {index: {"title"} for index, item in enumerate(self.candidates or []) if item.title is None}
+        return self.model_dump(exclude={"candidates": omit_title})
 
 
 class BuildRecord(SnapshotModel):
@@ -164,6 +240,8 @@ class BuildRecord(SnapshotModel):
     spent_units: Annotated[int, Field(ge=0, le=80)]
     calls: list[ResearchCall]
     fields: dict[str, DossierField] | None
+    versions: list[PageVersion] | None = None
+    projected: bool = False
 
     @model_validator(mode="after")
     def consistent_build(self):
@@ -176,12 +254,17 @@ class BuildRecord(SnapshotModel):
             if self.fields is not None:
                 raise ValueError("Failed build contains fields.")
             return self
-        if self.fields is None or set(self.fields) != set(FIELDS):
+        expected_fields = FIELDS if self.versions is None else PROFILE_FIELDS
+        if self.fields is None or set(self.fields) != set(expected_fields):
             raise ValueError("Ready build requires all fields.")
         for name, field in self.fields.items():
+            candidate_type = int if name in ("founded_year", "funding_total") else str
+            if any(type(candidate.value) is not candidate_type or (candidate.title is not None) != (name == "executives")
+                   for candidate in field.candidates or ()):
+                raise ValueError("Invalid candidate field or value type.")
             if field.value is None:
                 continue
-            expected = int if name in ("founded_year", "funding_total") else str
+            expected = list if name == "executives" else int if name in ("founded_year", "funding_total") else str
             if type(field.value) is not expected:
                 raise ValueError("Invalid field value type.")
             if name == "headcount_range" and field.value not in COUNTS:
@@ -197,19 +280,27 @@ class Dossier(SnapshotModel):
     id: IDENTIFIER
     domain: str
     builds: list[BuildRecord] = Field(default_factory=list)
+    legacy_builds: list[BuildRecord] = Field(default_factory=list)
+    history: dict[str, list[HistoryEntry]] = Field(default_factory=lambda: {name: [] for name in PROFILE_FIELDS})
+
+    def latest_ready(self):
+        return next((build for build in reversed(self.builds) if build.outcome == "ready"), None)
 
     def summary(self, active=None):
-        state = "building" if active else self.builds[-1].outcome if self.builds else "failed"
+        last = self.builds[-1] if self.builds else None
+        if (last is None or last.projected) and self.legacy_builds:
+            last = self.legacy_builds[-1]
+        state = "building" if active else last.outcome if last else "failed"
         return {"dossier_id": self.id, "domain": self.domain, "state": state}
 
     def current(self, active=None, *, detail):
-        ready = next((build for build in reversed(self.builds) if build.outcome == "ready"), None)
+        ready = self.latest_ready()
         response = self.summary(active)
         response["researched_at"] = ready.time if ready else None
-        response["spent_units"] = sum(build.spent_units for build in self.builds) + (active.spent if active else 0)
+        response["spent_units"] = sum(build.spent_units for build in (*self.legacy_builds, *self.builds)) + (active.spent if active else 0)
         if detail:
             response["fields"] = (
-                {name: field.model_dump() for name, field in ready.fields.items()}
+                {name: ready.fields[name].public() for name in PROFILE_FIELDS}
                 if ready else unknown_fields()
             )
         else:
@@ -233,10 +324,12 @@ class Snapshot(SnapshotModel):
     tokens: dict[str, IDENTIFIER]
     dossiers: dict[str, Dossier]
     replays: dict[str, dict[str, dict[str, Replay]]]
+    schema_stage: Literal[3] | None = None
+    changes: list[Change] = Field(default_factory=list)
 
     @classmethod
     def empty(cls, users=None):
-        return cls(users=users or {}, tokens={}, dossiers={}, replays={})
+        return cls(users=users or {}, tokens={}, dossiers={}, replays={}, schema_stage=3)
 
     @model_validator(mode="after")
     def check_references(self):
@@ -249,6 +342,9 @@ class Snapshot(SnapshotModel):
             raise ValueError("Duplicate dossier identifier.")
         if any(domain != dossier.domain or not valid_hostname(domain) for domain, dossier in self.dossiers.items()):
             raise ValueError("Invalid dossier index.")
+        if any(change.seq != index or change.domain not in self.dossiers or change.field not in PROFILE_FIELDS
+               for index, change in enumerate(self.changes, 1)):
+            raise ValueError("Invalid change feed.")
         for user_id, paths in self.replays.items():
             if user_id not in user_ids:
                 raise ValueError("Invalid replay owner.")

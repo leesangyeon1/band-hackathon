@@ -12,6 +12,11 @@ const KINDS = {
   news: "News",
   aggregator: "Aggregator",
 };
+const EXECUTIVES = [
+  ["cfo", "Chief financial officer"],
+  ["coo", "Chief operating officer"],
+  ["cto", "Chief technology officer"],
+];
 const SESSION = "dossier.session";
 const root = document.querySelector("#main");
 const topbar = document.querySelector("#topbar");
@@ -314,6 +319,18 @@ function dossierFields(data) {
   return el("section", { class: "fields", "aria-label": "Dossier fields" }, cards);
 }
 
+function executivePanel(field) {
+  if (!field) return null;
+  const people = new Map((field.value || []).map((member) => [member.title, member.name]));
+  return el("section", { class: "executive-panel surface", "aria-label": "Executives" },
+    div("card-head", el("h2", {}, "Executives"), stateChip(field.status)),
+    people.size ? div("executive-grid", EXECUTIVES.filter(([role]) => people.has(role)).map(([role, label]) =>
+      div("executive-member", el("h3", {}, label), el("p", { class: "field-value" }, people.get(role)),
+        field.candidates.filter((candidate) => candidate.title === role && candidate.value === people.get(role))
+          .map((candidate) => quote(candidate, {})))))
+      : el("p", { class: "empty-source" }, "No supporting executive sources yet."));
+}
+
 function detailScreen(domainRoute) {
   const refresh = button("Refresh dossier", "primary", test("dossier-refresh"));
   const reload = button("Reload", "secondary", test("dossier-reload"));
@@ -359,7 +376,7 @@ function detailScreen(domainRoute) {
       reads.replaceChildren();
       const notice = data.state === "building" ? message("Research is running. Previously verified fields stay visible.", "loading")
         : data.state === "failed" ? message("The latest research attempt failed. You can refresh to try again.", "bad") : null;
-      content.replaceChildren(...[notice, dossierFields(data)].filter(Boolean));
+      content.replaceChildren(...[notice, dossierFields(data), executivePanel(data.fields.executives)].filter(Boolean));
       polling(data.state === "building");
     } catch (error) {
       if (sequence < received || handleSession(error)) return;
@@ -388,10 +405,10 @@ function detailScreen(domainRoute) {
   read();
 }
 
-function candidateCard(name, candidate, index) {
+function candidateCard(name, candidate, index, withSelector = true) {
   const kind = KINDS[candidate.kind] || "Source kind unavailable";
   const attrs = {
-    ...test("candidate-" + name + "-" + (index + 1)),
+    ...(withSelector ? test("candidate-" + name + "-" + (index + 1)) : {}),
     "data-value": String(candidate.value),
     "data-provider": candidate.provider,
     "data-kind": candidate.kind || "",
@@ -416,12 +433,23 @@ async function evidenceScreen(domainRoute) {
     const data = await api(domainRoute);
     heading.replaceChildren(el("h1", {}, "Evidence"), el("p", {}, data.domain));
     backlink.href = domainPath(data.domain);
-    content.replaceChildren(...FIELDS.map(([name, label]) => {
+    const groups = FIELDS.map(([name, label]) => {
       const candidates = data.fields[name].candidates;
       return el("section", { class: "evidence-section surface", ...test("evidence-" + name) },
         el("h2", {}, label), candidates.length ? candidates.map((item, index) => candidateCard(name, item, index))
           : el("p", { class: "empty-source", ...test("evidence-empty-" + name) }, "No supporting candidates."));
-    }));
+    });
+    const leadership = data.fields.executives;
+    if (leadership) {
+      const roles = EXECUTIVES.map(([title, label]) => {
+        const options = leadership.candidates.filter((candidate) => candidate.title === title);
+        return options.length ? div("executive-evidence-group", el("h3", {}, label),
+          options.map((candidate, index) => candidateCard(title, candidate, index, false))) : null;
+      }).filter(Boolean);
+      groups.push(el("section", { class: "evidence-section surface" }, el("h2", {}, "Executives"),
+        roles.length ? roles : el("p", { class: "empty-source" }, "No supporting executive candidates.")));
+    }
+    content.replaceChildren(...groups);
   } catch (error) {
     if (!handleSession(error)) content.replaceChildren(message(error instanceof Refused ? error.message : "Couldn't load evidence.", "bad"));
   }

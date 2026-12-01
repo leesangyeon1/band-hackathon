@@ -4,8 +4,8 @@ from datetime import UTC, datetime
 import re
 from urllib.parse import urlsplit
 
-from state import DossierField, instant, normalized_domain, unknown_fields
-from support import FIELDS, Support, prose, sentences, squeeze
+from state import day, instant, normalized_domain, unknown_fields
+from support import FIELDS, TITLES, Support, prose, sentences, squeeze
 
 
 AUTHORITY = {"own": 2, "filing": 2, "news": 1, "aggregator": 0, None: 0}
@@ -33,7 +33,7 @@ def valid_publication(value):
     return None
 
 
-def page_metadata(domain, url, text, *, legacy, recorded):
+def header_values(text):
     lines = text.splitlines()
     remainder = prose(text)
     header = lines[:len(lines) - len(remainder)]
@@ -41,6 +41,25 @@ def page_metadata(domain, url, text, *, legacy, recorded):
     for line in header:
         key, _, value = line.partition(":")
         values.setdefault(key, value.strip())
+    return values
+
+
+def effective_date(effective, published):
+    if effective is not None:
+        try:
+            return day(effective).isoformat()
+        except ValueError:
+            pass
+    if published is not None:
+        try:
+            return instant(published)[0][0].astimezone(UTC).date().isoformat()
+        except (ValueError, OverflowError):
+            pass
+    return None
+
+
+def page_metadata(domain, url, text, *, legacy, recorded):
+    values = header_values(text)
 
     kind = values.get("Kind")
     published = valid_publication(values.get("Published"))
@@ -49,7 +68,7 @@ def page_metadata(domain, url, text, *, legacy, recorded):
             kind = None
         kind = kind or recorded.get("kind")
         published = published or valid_publication(recorded.get("published_at") or recorded.get("published_date"))
-        return (kind if isinstance(kind, str) and kind in AUTHORITY else None), published
+        return (kind if isinstance(kind, str) and kind in AUTHORITY else None), published, effective_date(values.get("Effective"), published)
 
     if kind not in AUTHORITY or kind is None:
         try:
@@ -57,13 +76,16 @@ def page_metadata(domain, url, text, *, legacy, recorded):
         except ValueError:
             own = False
         kind = "own" if own else "aggregator"
-    return kind, published
+    return kind, published, effective_date(values.get("Effective"), published)
 
 
 def rank(candidates):
     ordered = sorted(
         candidates,
-        key=lambda row: (row["url"], PROVIDER_ORDER[row["provider"]], row["value"]),
+        key=lambda row: (
+            row["url"], PROVIDER_ORDER[row["provider"]],
+            row["value"].strip() if isinstance(row["value"], str) else row["value"]
+        ),
     )
 
     def authority_and_time(row):
@@ -71,6 +93,39 @@ def rank(candidates):
         return AUTHORITY[row["kind"]], published is not None, instant(published)[0] if published else NO_PUBLICATION
 
     return sorted(ordered, key=authority_and_time, reverse=True)
+
+
+def citation(row):
+    return {key: row[key] for key in ("url", "excerpt", "provider")}
+
+
+def select_profile(options):
+    fields = unknown_fields()
+    for field in FIELDS:
+        ordered = rank(options.get(field, ()))
+        if not ordered:
+            continue
+        first = ordered[0]
+        fields[field] = {
+            "value": first["value"],
+            "status": "contested" if any(row["value"] != first["value"] for row in ordered) else "known",
+            "citations": [citation(row) for row in ordered if row["value"] == first["value"]],
+            "candidates": [{**row, "selected": index == 0} for index, row in enumerate(ordered)],
+            "true_from": first["true_from"],
+            "learned_at": first["retrieved_at"],
+        }
+    titles = [rank(options.get(title, ())) for title in TITLES]
+    groups = [rows for rows in titles if rows]
+    if groups:
+        fields["executives"] = {
+            "value": [{"title": rows[0]["title"], "name": rows[0]["value"]} for rows in groups],
+            "status": "contested" if any(row["value"] != rows[0]["value"] for rows in groups for row in rows) else "known",
+            "citations": [citation(row) for rows in groups for row in rows if row["value"] == rows[0]["value"]],
+            "candidates": [{**row, "selected": index == 0} for rows in groups for index, row in enumerate(rows)],
+            "true_from": max(rows[0]["true_from"] for rows in groups) if all(rows[0]["true_from"] for rows in groups) else None,
+            "learned_at": groups[0][0]["retrieved_at"],
+        }
+    return fields
 
 
 def named_claims(payload, structured=None):
@@ -112,9 +167,10 @@ class PageEvidence:
         self.domain = domain
         self.timestamp = timestamp
         self.support = Support(domain)
-        self.by_field = {field: {} for field in FIELDS}
+        self.by_field = {field: {} for field in (*FIELDS, *TITLES)}
+        self.pages = {}
 
-    def add(self, field, value, url, excerpt, provider, kind, published_at):
+    def add(self, field, value, url, excerpt, provider, kind, published_at, true_from=None):
         key = url, value
         by_value = self.by_field[field]
         candidate = {
@@ -125,23 +181,29 @@ class PageEvidence:
             "kind": kind,
             "published_at": published_at,
             "retrieved_at": self.timestamp,
+            "learned_at": self.timestamp,
+            "true_from": true_from,
             "selected": False,
         }
+        if field in TITLES:
+            candidate["title"] = field
         previous = by_value.get(key)
         by_value[key] = rank((previous, candidate))[0] if previous is not None else candidate
 
     def page(self, url, text, provider, *, legacy=False, recorded=None):
-        if not isinstance(url, str) or not url or not isinstance(text, str) or not text:
+        if not isinstance(url, str) or not url or not isinstance(text, str):
             return
-        kind, published = page_metadata(self.domain, url, text, legacy=legacy, recorded=recorded or {})
+        kind, published, effective = page_metadata(self.domain, url, text, legacy=legacy, recorded=recorded or {})
+        self.pages[url] = effective
         for line in prose(text):
             for sentence in sentences(line):
                 excerpt = squeeze(sentence)
                 for field, value in self.support.statements(excerpt).items():
-                    self.add(field, value, url, excerpt, provider, kind, published)
+                    if not legacy or field in FIELDS:
+                        self.add(field, value, url, excerpt, provider, kind, published, effective)
 
     def claim(self, field, value, url, text, provider):
-        if field not in self.by_field or not isinstance(url, str) or not url or not isinstance(text, str):
+        if field not in FIELDS or not isinstance(url, str) or not url or not isinstance(text, str):
             return
         excerpt = squeeze(text)
         supported = self.support.statements(excerpt).get(field)
@@ -149,68 +211,55 @@ class PageEvidence:
             self.add(field, value, url, excerpt, provider, None, None)
 
     def missing(self):
-        return [field for field, values in self.by_field.items() if not values]
+        return [field for field in FIELDS if not self.by_field[field]]
+
+    def needs_leadership(self):
+        return any(not self.by_field[title] for title in TITLES)
 
     def fields(self):
-        fields = unknown_fields()
-        for field, candidates in self.by_field.items():
-            if not candidates:
-                continue
-            ordered = rank(candidates.values())
-            selected = ordered[0]["value"]
-            distinct = {row["value"] for row in ordered}
-            fields[field] = {
-                "value": selected,
-                "status": "contested" if len(distinct) > 1 else "known",
-                "citations": [
-                    {key: row[key] for key in ("url", "excerpt", "provider")}
-                    for row in ordered if row["value"] == selected
-                ],
-                "candidates": [{**row, "selected": index == 0} for index, row in enumerate(ordered)],
-            }
-        return fields
+        return select_profile({field: list(rows.values()) for field, rows in self.by_field.items()})
+
+    def versions(self, fields):
+        versions = {url: {"url": url, "true_from": effective, "candidates": {}} for url, effective in self.pages.items()}
+        for field, result in fields.items():
+            for row in result["candidates"]:
+                url = row["url"]
+                version = versions.setdefault(url, {"url": url, "true_from": row["true_from"], "candidates": {}})
+                version["candidates"].setdefault(field, []).append(row)
+        return list(versions.values())
 
 
-def migrate_snapshot(snapshot):
-    """Recover every legacy candidate from provider payloads, with no network access."""
-    for dossier in snapshot.dossiers.values():
-        for build in dossier.builds:
-            if build.fields is None:
+def extracted_pages(build):
+    for call in build.calls:
+        if call.operation != "extract" or call.status != "answered":
+            continue
+        payload = call.response
+        for page in items(payload) if not isinstance(payload, dict) else items(payload.get("documents")):
+            if not isinstance(page, dict) or not isinstance(page.get("url"), str):
                 continue
-            if all(field.candidates is not None for field in build.fields.values()):
-                for field in build.fields.values():
-                    rows = [item.model_dump() for item in field.candidates]
-                    if rows != rank(rows):
-                        raise ValueError("Candidates are out of rank order.")
-                    citations = [{key: row[key] for key in ("url", "excerpt", "provider")} for row in rows if row["value"] == field.value]
-                    if citations != [citation.model_dump() for citation in field.citations]:
-                        raise ValueError("Citations do not match selected candidate value.")
-                continue
-            evidence = PageEvidence(dossier.domain, build.time)
-            for call in build.calls:
-                payload = call.response
-                if call.operation == "search":
-                    for page in items(object_value(payload).get("results")):
-                        if not isinstance(page, dict):
-                            continue
-                        recorded = object_value(page.get("metadata")) | object_value(page.get("additional_data"))
-                        for body in (page.get("content"), page.get("description")):
-                            evidence.page(page.get("url"), body, call.provider, legacy=True, recorded=recorded)
-                elif call.operation == "extract":
-                    for page in items(payload) if not isinstance(payload, dict) else items(payload.get("documents")):
-                        if not isinstance(page, dict):
-                            continue
-                        data = object_value(page.get("data"))
-                        recorded = object_value(page.get("metadata")) | object_value(page.get("extra"))
-                        body = data.get("markdown") or data.get("text") or page.get("content")
+            data = object_value(page.get("data"))
+            body = next((value for value in (data.get("markdown"), data.get("text"), page.get("content")) if isinstance(value, str)), "")
+            recorded = object_value(page.get("metadata")) | object_value(page.get("extra"))
+            yield page["url"], body, call.provider, recorded
+
+
+def legacy_evidence(dossier, build):
+    evidence = PageEvidence(dossier.domain, build.time)
+    for call in build.calls:
+        payload = call.response
+        if call.operation == "search":
+            for page in items(object_value(payload).get("results")):
+                if isinstance(page, dict):
+                    recorded = object_value(page.get("metadata")) | object_value(page.get("additional_data"))
+                    for body in (page.get("content"), page.get("description")):
                         evidence.page(page.get("url"), body, call.provider, legacy=True, recorded=recorded)
-                else:
-                    result = object_value(payload).get("result")
-                    for field, value, url, excerpt in named_claims(result):
-                        evidence.claim(field, value, url, excerpt, call.provider)
-
-            # A legacy citation is itself provider-served text documented by the older stage.
-            for name, field in build.fields.items():
-                for citation in field.citations:
-                    evidence.claim(name, field.value, citation.url, citation.excerpt, citation.provider)
-            build.fields = {name: DossierField.model_validate(value) for name, value in evidence.fields().items()}
+        elif call.operation == "research":
+            result = object_value(payload).get("result")
+            for field, value, url, excerpt in named_claims(result):
+                evidence.claim(field, value, url, excerpt, call.provider)
+    for url, body, provider, recorded in extracted_pages(build):
+        evidence.page(url, body, provider, legacy=True, recorded=recorded)
+    for name, field in build.fields.items():
+        for note in field.citations:
+            evidence.claim(name, field.value, note.url, note.excerpt, note.provider)
+    return evidence
