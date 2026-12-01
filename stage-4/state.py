@@ -292,6 +292,15 @@ class Dossier(SnapshotModel):
     builds: list[BuildRecord] = Field(default_factory=list)
     legacy_builds: list[BuildRecord] = Field(default_factory=list)
     history: dict[str, list[HistoryEntry]] = Field(default_factory=lambda: {name: [] for name in PROFILE_FIELDS})
+    standing_start: Annotated[int, Field(ge=0)] = 0
+
+    @model_validator(mode="after")
+    def check_standing_start(self):
+        if self.standing_start and (
+            self.standing_start >= len(self.builds) or self.builds[self.standing_start].outcome != "ready"
+        ):
+            raise ValueError("Standing origins must start at a ready build.")
+        return self
 
     def latest_ready(self):
         return next((build for build in reversed(self.builds) if build.outcome == "ready"), None)

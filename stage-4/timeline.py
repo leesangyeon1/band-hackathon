@@ -96,7 +96,7 @@ def record_completed(snapshot, dossier, build):
                 key = candidate.title or field, candidate.value, candidate.url, candidate.provider
                 seen.setdefault(key, candidate.learned_at or prior.time)
         track_learning(build, seen, previous)
-        annotate_origins(dossier.builds, build)
+        annotate_origins(dossier.builds[dossier.standing_start:], build)
 
         for name in PROFILE_FIELDS:
             new = build.fields[name]
@@ -304,7 +304,10 @@ def migrate_snapshot(snapshot):
         for index, build in enumerate(dossier.builds):
             if build.fields is not None:
                 track_learning(build, known, previous)
-                annotate_origins(dossier.builds[:index], build)
+                # Earlier Stage 2 builds remain readable as historical snapshots.
+                # Only the imported ready snapshot seeds standing origins for later builds.
+                annotate_origins([], build)
+                dossier.standing_start = index
                 previous = build
         if previous:
             for field, result in previous.fields.items():
