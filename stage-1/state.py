@@ -25,10 +25,14 @@ PASSWORD_HASH = re.compile(r"[0-9a-f]{32}:[0-9a-f]{64}")
 COUNTS = {name for _, name in HEADCOUNTS} | {"10001+"}
 
 
+def valid_hostname(domain):
+    labels = domain.split(".")
+    return len(domain) <= 253 and len(labels) >= 2 and all(LABEL.fullmatch(label) for label in labels)
+
+
 def normalized_domain(value):
     domain = value.strip().lower().removesuffix(".").removeprefix("www.")
-    labels = domain.split(".")
-    if len(domain) > 253 or len(labels) < 2 or not all(LABEL.fullmatch(label) for label in labels):
+    if not valid_hostname(domain):
         raise ValueError("Domain must be a host name.")
     return domain
 
@@ -208,7 +212,7 @@ class Snapshot(SnapshotModel):
             raise ValueError("Invalid session reference.")
         if len({dossier.id for dossier in self.dossiers.values()}) != len(self.dossiers):
             raise ValueError("Duplicate dossier identifier.")
-        if any(domain != dossier.domain or domain != normalized_domain(domain) for domain, dossier in self.dossiers.items()):
+        if any(domain != dossier.domain or not valid_hostname(domain) for domain, dossier in self.dossiers.items()):
             raise ValueError("Invalid dossier index.")
         for user_id, paths in self.replays.items():
             if user_id not in user_ids:

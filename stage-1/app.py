@@ -310,8 +310,8 @@ async def advance_clock(request):
 
 async def export_state(request):
     service = request.app.state.service
-    snapshot = Export(track="dossier", format_version=1, state=service.data)
-    return Json(snapshot.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
+    snapshot = {"track": "dossier", "format_version": 1, "state": service.data.model_dump(mode="json")}
+    return Json(snapshot, headers={"Cache-Control": "no-store"})
 
 
 async def import_state(request):
