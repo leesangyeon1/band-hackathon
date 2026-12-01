@@ -1,0 +1,6 @@
+webrouter==0.17.0
+nimble-python==1.6.0
+pydantic==2.14.4
+regex==2026.11.30
+starlette==0.52.1
+uvicorn==0.55.0
