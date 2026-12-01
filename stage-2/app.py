@@ -17,7 +17,7 @@ from starlette.staticfiles import StaticFiles
 
 from research import Build, Research
 from state import (
-    ApiError, BuildEvidence, Dossier, EMAIL, Receipt, Snapshot, Store, Runtime,
+    ApiError, BuildEvidence, BuildHistory, CompletedBuild, Dossier, EMAIL, Receipt, Snapshot, Store, Runtime,
     check_credentials, clock_time, digest, invalid, malformed, new_id, normalize_domain,
     password_digest, prepare_user, rank_evidence, string, timestamp, unauthenticated,
 )
@@ -189,10 +189,21 @@ async def finish_build(runtime, research, build, dossier):
         logger.warning("Build ended early (%s).", type(error).__name__)
     if runtime.jobs.get(build.domain) is not build:
         return
-    changes = {"spent_units": dossier.spent_units + build.spent,
-               "state": "ready" if build.succeeded else "failed"}
-    if build.succeeded:
-        evidence = BuildEvidence.capture(build.evidence)
+    history = dossier.build_history
+    evidence = BuildEvidence.capture(build.evidence) if build.succeeded else None
+    record = CompletedBuild(
+        order=len(history.builds) + 1,
+        started_at=build.started_at,
+        outcome="ready" if build.succeeded else "failed",
+        spent_units=build.spent,
+        evidence=evidence,
+    )
+    changes = {
+        "spent_units": dossier.spent_units + record.spent_units,
+        "state": record.outcome,
+        "build_history": history.model_copy(update={"builds": [*history.builds, record]}),
+    }
+    if evidence is not None:
         changes["fields"] = rank_evidence(build.domain, evidence, build.started_at)
         changes["researched_at"] = build.started_at
         changes["evidence"] = evidence
@@ -222,7 +233,7 @@ async def create_dossier(request):
     dossier = runtime.store.dossiers.get(domain)
     status = 200
     if dossier is None:
-        dossier = Dossier(dossier_id=new_id("d"), domain=domain)
+        dossier = Dossier(dossier_id=new_id("d"), domain=domain, build_history=BuildHistory())
         runtime.store.dossiers[domain] = dossier
         launch(request, runtime, dossier, received_at)
         status = 202
@@ -268,7 +279,10 @@ async def get_dossier(request):
     runtime = request.app.state.runtime
     authenticate(request, runtime)
     dossier = find_dossier(request, runtime)
-    return json_response({**dossier.model_dump(mode="json", exclude={"evidence"}),
+    return json_response({"dossier_id": dossier.dossier_id, "domain": dossier.domain,
+                          **dossier.model_dump(mode="json", exclude={
+                              "dossier_id", "domain", "evidence", "build_history",
+                          }),
                           **dossier_state(runtime, dossier)})
 
 

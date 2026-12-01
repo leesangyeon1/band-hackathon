@@ -22,6 +22,7 @@ TIMESTAMP = re.compile(
     r"(?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
 HASH_WORKERS = asyncio.Semaphore(4)
+BUILD_BUDGET = 80
 HEX_DIGEST = r"^[0-9a-f]{64}$"
 OpaqueId = Annotated[str, StringConstraints(min_length=1, max_length=64)]
 Digest = Annotated[str, StringConstraints(pattern=HEX_DIGEST)]
@@ -327,9 +328,7 @@ def migrate_legacy(dossier):
     }
 
 
-class Dossier(Data):
-    dossier_id: OpaqueId
-    domain: str
+class DossierProjection(Data):
     state: Literal["ready", "failed"] = "failed"
     researched_at: str | None = None
     spent_units: Annotated[int, Field(ge=0)] = 0
@@ -341,6 +340,37 @@ class Dossier(Data):
     )
     # Legacy dossiers carry no last-ready evidence record.
     evidence: BuildEvidence | None = Field(default=None, exclude_if=lambda evidence: evidence is None)
+
+
+class ImportedBaseline(DossierProjection):
+    origin: Literal["stage1", "stage2_latest_only"]
+
+
+class CompletedBuild(Data):
+    order: Annotated[int, Field(ge=1)]
+    started_at: str
+    outcome: Literal["ready", "failed"]
+    spent_units: Annotated[int, Field(ge=0, le=BUILD_BUDGET)]
+    evidence: BuildEvidence | None
+
+    @model_validator(mode="after")
+    def valid_completion(self):
+        timestamp(self.started_at)
+        if (self.outcome == "ready") != (self.evidence is not None):
+            raise ValueError("Only ready builds have gathered evidence")
+        return self
+
+
+class BuildHistory(Data):
+    baseline: ImportedBaseline | None = None
+    builds: list[CompletedBuild] = Field(default_factory=list)
+
+
+class Dossier(DossierProjection):
+    dossier_id: OpaqueId
+    domain: str
+    # Absence in an incoming snapshot identifies a pre-journal dossier.
+    build_history: BuildHistory | None = None
 
     def summary(self, state=None):
         return {"dossier_id": self.dossier_id, "domain": self.domain, "state": state or self.state}
@@ -388,46 +418,88 @@ class Store(Data):
         for domain, dossier in self.dossiers.items():
             if dossier.domain != domain or not valid_host(domain):
                 raise ValueError("Invalid dossier domain")
-            if dossier.researched_at is not None:
-                timestamp(dossier.researched_at)
-            elif dossier.state == "ready":
-                raise ValueError("Ready dossier lacks a research time")
-            validate_fields(dossier)
-            legacy = all(field.candidates is None for field in dossier.fields.values())
-            if dossier.evidence is not None:
-                if dossier.researched_at is None:
-                    raise ValueError("Build evidence lacks a research time")
-                if legacy:
-                    dossier.evidence.verify_fields(domain, dossier.fields)
-                else:
-                    dossier.evidence.validate_claims(domain)
-                    if (
-                        dossier.fields != rank_evidence(domain, dossier.evidence, dossier.researched_at)
-                        and dossier.fields != rank_evidence(
-                            domain, dossier.evidence, dossier.researched_at, imported=True
-                        )
-                    ):
-                        raise ValueError("Candidate list does not match the saved evidence")
-            elif any(
-                candidate.kind is not None or candidate.published_at is not None
-                for field in dossier.fields.values() for candidate in field.candidates or []
-            ):
-                raise ValueError("Legacy citations lack recorded page metadata")
-            if legacy:
-                self.dossiers[domain] = dossier.model_copy(update={"fields": migrate_legacy(dossier)})
+            if dossier.build_history is not None:
+                validate_build_history(dossier)
+                continue
+            stage1 = validate_projection(domain, dossier)
+            fields = migrate_legacy(dossier) if stage1 else dossier.fields
+            baseline = ImportedBaseline(
+                origin="stage1" if stage1 else "stage2_latest_only",
+                state=dossier.state, researched_at=dossier.researched_at, spent_units=dossier.spent_units,
+                fields=fields, evidence=dossier.evidence,
+            )
+            self.dossiers[domain] = dossier.model_copy(update={
+                "fields": fields, "build_history": BuildHistory(baseline=baseline),
+            })
         return self
 
 
-def validate_fields(dossier):
-    if set(dossier.fields) != set(FIELDS):
+def validate_build_history(dossier):
+    history = dossier.build_history
+    baseline = history.baseline
+    if baseline is not None and validate_projection(dossier.domain, baseline):
+        raise ValueError("Build baseline must use Stage 2 candidates")
+    previous = baseline if baseline is not None else DossierProjection()
+    spent = previous.spent_units
+    outcome = previous.state
+    last_ready = None
+    for order, build in enumerate(history.builds, start=1):
+        if build.order != order:
+            raise ValueError("Build records must be in consecutive order")
+        spent += build.spent_units
+        outcome = build.outcome
+        if build.evidence is not None:
+            build.evidence.validate_claims(dossier.domain)
+            last_ready = build
+    fields, evidence, researched_at = previous.fields, previous.evidence, previous.researched_at
+    if last_ready is not None:
+        evidence, researched_at = last_ready.evidence, last_ready.started_at
+        fields = rank_evidence(dossier.domain, evidence, researched_at)
+    if (dossier.state != outcome or dossier.spent_units != spent or dossier.researched_at != researched_at
+            or dossier.evidence != evidence or dossier.fields != fields):
+        raise ValueError("Dossier projection does not match the build history")
+
+
+def validate_projection(domain, projection):
+    if projection.researched_at is not None:
+        timestamp(projection.researched_at)
+    elif projection.state == "ready":
+        raise ValueError("Ready dossier lacks a research time")
+    validate_fields(domain, projection)
+    stage1 = all(field.candidates is None for field in projection.fields.values())
+    evidence = projection.evidence
+    if evidence is not None:
+        if projection.researched_at is None:
+            raise ValueError("Build evidence lacks a research time")
+        if stage1:
+            evidence.verify_fields(domain, projection.fields)
+        else:
+            evidence.validate_claims(domain)
+            stage1_baseline = isinstance(projection, ImportedBaseline) and projection.origin == "stage1"
+            variants = (True,) if stage1_baseline else (False, True)
+            if not any(
+                projection.fields == rank_evidence(domain, evidence, projection.researched_at, imported=imported)
+                for imported in variants
+            ):
+                raise ValueError("Candidate list does not match the saved evidence")
+    elif any(
+        candidate.kind is not None or candidate.published_at is not None
+        for field in projection.fields.values() for candidate in field.candidates or []
+    ):
+        raise ValueError("Legacy citations lack recorded page metadata")
+    return stage1
+
+
+def validate_fields(domain, projection):
+    if set(projection.fields) != set(FIELDS):
         raise ValueError("Incomplete dossier fields")
-    if len({field.candidates is None for field in dossier.fields.values()}) != 1:
+    if len({field.candidates is None for field in projection.fields.values()}) != 1:
         raise ValueError("Incomplete candidate state")
-    for name, field in dossier.fields.items():
+    for name, field in projection.fields.items():
         if field.candidates is not None:
             for candidate in field.candidates:
-                supported = supported_values(dossier.domain, candidate.excerpt).get(name)
-                if supported != candidate.value or candidate.retrieved_at != dossier.researched_at:
+                supported = supported_values(domain, candidate.excerpt).get(name)
+                if supported != candidate.value or candidate.retrieved_at != projection.researched_at:
                     raise ValueError("Invalid candidate evidence or retrieval time")
             if rank_field(field.candidates) != field:
                 raise ValueError("Invalid candidate order or projection")
@@ -438,9 +510,9 @@ def validate_fields(dossier):
             if field.value is not None or field.citations:
                 raise ValueError("Invalid unknown field")
             continue
-        if dossier.researched_at is None or field.value is None or not field.citations:
+        if projection.researched_at is None or field.value is None or not field.citations:
             raise ValueError("Missing evidence")
-        if any(supported_values(dossier.domain, citation.excerpt).get(name) != field.value
+        if any(supported_values(domain, citation.excerpt).get(name) != field.value
                for citation in field.citations):
             raise ValueError("Unsupported citation")
 
@@ -457,7 +529,8 @@ class Snapshot(Data):
             if {"users", "tokens", "dossiers", "receipts"} <= state.keys():
                 dossiers = state["dossiers"]
                 if isinstance(dossiers, dict) and all(
-                    isinstance(dossier, dict) and (Dossier.model_fields.keys() - {"evidence"}) <= dossier.keys()
+                    isinstance(dossier, dict)
+                    and (Dossier.model_fields.keys() - {"evidence", "build_history"}) <= dossier.keys()
                     for dossier in dossiers.values()
                 ):
                     return data

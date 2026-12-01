@@ -12,10 +12,10 @@ from nimble_python import AsyncNimble
 from web_router import AsyncWebRouter, ExtractFailedError, ProviderError, WebRouterError
 
 from evidence import Evidence, FIELDS, PHRASES, Source
+from state import BUILD_BUDGET
 
 
 logger = logging.getLogger(__name__)
-BUILD_BUDGET = 80
 RENDER_COST = 3
 CLAIM_PAGE_RESERVE = 6 * RENDER_COST
 INTEGER_FIELDS = {"founded_year", "funding_total"}
