@@ -44,12 +44,14 @@ class PaidCall:
         self.build = build
         self.cost = cost
         self.status = None
+        self.sent = False
 
     async def send(self, transport, request):
         self.status = None
         runtime = self.build.runtime
         if not runtime.reserve(self.build, self.cost):
             raise BudgetExhausted()
+        self.sent = True
         try:
             response = await transport.handle_async_request(request)
             self.status = response.status_code
@@ -134,9 +136,9 @@ class Build:
     def spent(self):
         return self.runtime.active[self.domain].spent_units
 
-    async def call(self, cost, call, *, retry_refused=False):
-        result, refused = await self.try_call(cost, call)
-        if retry_refused and refused:
+    async def call(self, cost, call, *, retry_transient=False):
+        result, transient = await self.try_call(cost, call)
+        if retry_transient and transient:
             result, _ = await self.try_call(cost, call)
         return result
 
@@ -156,12 +158,14 @@ class Build:
             if observed is not None and observed >= 400:
                 return None, observed >= 500
             if isinstance(error, ExtractFailedError) and observed is not None:
-                # The provider answered the HTTP request with an empty fetch result.
+                # A provider reply with a classified target failure gives a
+                # definitive empty result. An incomplete reply can be retried.
                 self.succeeded = True
-            return None, False
+                return None, all(failure.status_code is None for failure in error.url_failures)
+            return None, paid.sent and (observed is None or observed < 400)
         except Exception as error:
             logger.warning("Provider response could not be processed (%s).", type(error).__name__)
-            return None, paid.status is not None and paid.status >= 500
+            return None, paid.sent and (paid.status is None or paid.status < 400 or paid.status >= 500)
         else:
             self.succeeded = True
             return result, False
@@ -206,7 +210,7 @@ class Research:
     async def search(self, build, query, *, retry=False):
         return await build.call(1, lambda: self.router.search(
             query, search_depth="lite", max_results=10, data_apis=False,
-        ), retry_refused=retry)
+        ), retry_transient=retry)
 
     async def exact_search(self, build):
         reply = await self.search(build, build.domain)
@@ -266,7 +270,7 @@ class Research:
     async def extract(self, build, url, title):
         reply = await build.call(RENDER_COST, lambda: self.router.extract(
             url, format="markdown", data_apis=False, provider_options={"render": True},
-        ), retry_refused=True)
+        ), retry_transient=True)
         if reply is not None:
             for document in reply.documents:
                 if not valid_web_url(document.url):
