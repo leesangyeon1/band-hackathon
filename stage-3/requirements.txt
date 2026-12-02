@@ -1,3 +1,8 @@
-Flask>=3.1,<4
-gunicorn>=23,<24
-webrouter[search,extract,research]>=0.12.0,<0.13
+webrouter[search,extract,research]>=0.12.0,<0.18
+webrouter==0.17.0
+nimble-python==1.6.0
+httpx==0.29.0
+pydantic==2.14.4
+regex==2026.11.30
+starlette==1.10.0
+uvicorn==0.55.0

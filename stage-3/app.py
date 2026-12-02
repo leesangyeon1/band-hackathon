@@ -1,530 +1,563 @@
-"""Dossier HTTP API and browser entry points."""
+"""The Dossier Stage 1 HTTP API."""
 
-from bisect import bisect_right
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
 import re
-import secrets
-from threading import RLock
+from secrets import token_urlsafe
+import sys
+from uuid import uuid4
 
-from flask import Flask, Response, jsonify, render_template, request
-from werkzeug.exceptions import HTTPException
-from werkzeug.routing import PathConverter
+from pydantic import ValidationError
+from starlette.applications import Starlette
+from starlette.exceptions import HTTPException
+from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
 
-from candidates import check_date
-from state import (
-    Build, Dossier, DurableState, EMAIL, Instant, State, User, hash_password, normalize_domain,
-    password_matches, valid_id,
-)
-
-
-MAX_BUILD_UNITS = 80
-BEARER = re.compile(r"Bearer +([^\s,]+)", re.IGNORECASE)
-DECIMAL_DIGITS = re.compile(r"[0-9]+")
-app = Flask(__name__, static_folder="assets", static_url_path="/assets")
-app.json.sort_keys = False
-app.config["PROVIDE_AUTOMATIC_OPTIONS"] = False
-app.url_map.merge_slashes = False
+from research import Build, web_router
+from state import Clock, Dossier, EMAIL, Export, Replay, Snapshot, User, day, hash_password, instant, normalized_domain, verify_password
+from storage import Storage
+from timeline import effective_values, historical_dossier, migrate_snapshot, ready_at, record_completed
+from support import PROFILE_FIELDS
 
 
-class DomainPath(PathConverter):
-    regex = r"(?s:.*?)"
-    part_isolating = False
+BEARER = re.compile(r"Bearer +([A-Za-z0-9_-]+)", re.IGNORECASE | re.ASCII)
+DECIMAL = re.compile(r"[0-9]+")
+ASSETS = Path(__file__).with_name("assets")
 
 
-app.url_map.converters["domain"] = DomainPath
+class Json(JSONResponse):
+    media_type = "application/json; charset=utf-8"
+
+    def render(self, content):
+        return json.dumps(content, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("utf-8")
 
 
-class APIError(Exception):
+class ApiError(Exception):
     def __init__(self, status, code, message):
         self.status = status
         self.code = code
-        super().__init__(message)
+        self.message = message
 
 
 def invalid(message):
-    return APIError(422, "validation_failed", message)
+    return ApiError(422, "validation_failed", message)
 
 
 def malformed(message):
-    return APIError(400, "malformed_request", message)
+    return ApiError(400, "malformed_request", message)
 
 
 def unauthenticated():
-    return APIError(401, "unauthenticated", "Valid credentials are required.")
+    return ApiError(401, "unauthenticated", "Valid account credentials are required.")
 
 
 def not_found():
-    return APIError(404, "not_found", "Dossier not found.")
+    return ApiError(404, "not_found", "Resource was not found.")
 
 
-@app.errorhandler(APIError)
-def api_error_response(error):
-    return jsonify(error={"code": error.code, "message": str(error)}), error.status
+async def api_error(request, error):
+    return Json({"error": {"code": error.code, "message": error.message}}, status_code=error.status)
 
 
-@app.errorhandler(HTTPException)
-def http_error_response(error):
-    codes = {400: "malformed_request", 404: "not_found", 405: "method_not_allowed"}
-    response = jsonify(error={"code": codes.get(error.code, "http_error"), "message": error.name})
-    response.status_code = error.code
-    if error.code == 405 and error.valid_methods:
-        response.headers["Allow"] = ", ".join(error.valid_methods)
-    return response
+async def http_error(request, error):
+    if error.status_code == 404:
+        return await api_error(request, not_found())
+    return Json(
+        {"error": {"code": "method_not_allowed", "message": str(error.detail)}},
+        status_code=error.status_code, headers=error.headers,
+    )
 
 
-@app.after_request
-def json_charset(response):
-    if response.mimetype == "application/json":
-        response.content_type = "application/json; charset=utf-8"
-    if request.endpoint == "dossier_details":
-        response.vary.add("Accept")
-    return response
+def no_constant(token):
+    raise ValueError(f"Invalid JSON constant: {token}")
 
 
-def reject_json_constant(_value):
-    raise ValueError("Invalid JSON constant")
-
-
-def body_object():
+async def body_object(request):
     try:
-        value = json.loads(request.get_data().decode("utf-8"), parse_constant=reject_json_constant)
+        data = json.loads((await request.body()).decode("utf-8"), parse_constant=no_constant)
     except (ValueError, RecursionError):
         raise malformed("Expected a JSON object.") from None
-    if not isinstance(value, dict):
+    if not isinstance(data, dict):
         raise malformed("Expected a JSON object.")
-    return value
+    return data
 
 
-def string_field(body, name):
-    if name not in body:
-        raise invalid(f"{name} is required.")
-    value = body[name]
+def get_string(body, key):
+    if key not in body:
+        raise invalid(f"{key} is required.")
+    value = body[key]
     if not isinstance(value, str):
-        raise malformed(f"{name} must be a string.")
+        raise malformed(f"{key} must be a string.")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise invalid(f"{key} must be valid Unicode.") from None
     return value
 
 
-def request_domain(value):
+def domain_value(value):
     try:
-        return normalize_domain(value)
+        return normalized_domain(value)
     except ValueError as error:
         raise invalid(str(error)) from None
 
 
-def request_instant(body):
-    value = string_field(body, "now")
-    try:
-        return Instant.parse(value)
-    except ValueError as error:
-        raise invalid(str(error)) from None
+def email_value(body):
+    email = get_string(body, "email")
+    if not EMAIL.fullmatch(email):
+        raise invalid("A local@domain email is required.")
+    return email
 
 
-def as_of_parameter():
-    value = request.args.get("as_of")
-    if value is None:
-        return None
-    return request_instant({"now": value})
+def name_value(body):
+    name = get_string(body, "display_name")
+    if not 1 <= len(name) <= 100:
+        raise invalid("Display name must contain 1 to 100 characters.")
+    return name
 
 
-def credentials(body):
-    email = string_field(body, "email")
-    password = string_field(body, "password")
-    if EMAIL.fullmatch(email) is None:
-        raise invalid("Email must have the form local@domain.")
-    return email, password
+def query_integer(request, key, default, minimum, maximum=None):
+    raw = request.query_params.get(key)
+    if raw is None:
+        return default
+    if not DECIMAL.fullmatch(raw):
+        raise invalid(f"{key} must be an integer written in decimal digits.")
+    digits = raw.lstrip("0")
+    # An offset beyond any representable list length always yields an empty page.
+    value = int(digits or "0") if len(digits) <= 20 else sys.maxsize
+    if value < minimum or (maximum is not None and value > maximum):
+        raise invalid(f"{key} is out of range.")
+    return value
 
 
-def new_id(prefix):
-    return prefix + secrets.token_urlsafe(18)
+def idempotency(request):
+    key = request.headers.get("Idempotency-Key")
+    if not key:
+        raise ApiError(400, "missing_idempotency_key", "Idempotency-Key is required.")
+    if len(key) > 255:
+        raise invalid("Idempotency-Key may contain at most 255 characters.")
+    return key
 
 
 class Service:
     def __init__(self):
-        self.lock = RLock()
-        default_path = Path.home() / ".local/state/dossier/state.json"
-        self.store = DurableState(os.environ.get("DOSSIER_STATE_PATH", default_path))
-        self.state, self.clock, recovered = self.store.load()
-        self.observed_clock = None
-        if recovered:
-            self.persist()
-        self.workers = ThreadPoolExecutor(max_workers=64, thread_name_prefix="dossier")
+        self.storage = Storage()
+        self.data, clock = self.storage.load()
+        self.clock = Clock()
+        self.clock.fixed = clock
+        self.active = {}
+        self.passwords = ThreadPoolExecutor(max_workers=4, thread_name_prefix="password")
+        self.router = web_router() if os.environ.get("NIMBLE_API_KEY") else None
 
-    def persist(self):
-        # A wall-clock observation becomes a held instant only after restart.
-        self.store.save(self.state, self.clock or self.observed_clock)
+    async def password_work(self, operation, *args):
+        return await asyncio.get_running_loop().run_in_executor(self.passwords, operation, *args)
 
-    def replace(self, state, clock):
-        self.store.save(state, clock or self.observed_clock)
-        self.state = state
-        self.clock = clock
-        if clock is not None:
-            self.observed_clock = None
+    def save(self):
+        self.storage.save(self.data, self.clock.fixed)
 
-    def now(self, *, observe=False):
-        if self.clock is not None:
-            return self.clock
-        instant = Instant.parse(datetime.now(timezone.utc).isoformat())
-        if observe:
-            self.observed_clock = instant
-        return instant
+    def cancel_builds(self):
+        # Request transactions have no await points once they start mutating state.
+        tasks = [task for _, task in self.active.values()]
+        self.active.clear()
+        for task in tasks:
+            task.cancel()
+        return tasks
 
-    def authenticate(self):
-        match = BEARER.fullmatch(request.headers.get("Authorization", ""))
-        if match is None or match[1] not in self.state.tokens:
+    def replace(self, data, clock):
+        self.storage.save(data, clock)
+        self.cancel_builds()
+        self.data = data
+        self.clock.fixed = clock
+
+    def owner(self, request):
+        bearer = BEARER.fullmatch(request.headers.get("Authorization", ""))
+        owner = self.data.tokens.get(bearer[1]) if bearer else None
+        if owner is None:
             raise unauthenticated()
-        return self.state.tokens[match[1]]
+        return owner
 
-    def open_session(self, user):
-        token = secrets.token_urlsafe(32)
-        self.state.tokens[token] = user.id
-        self.persist()
-        return {"user_id": user.id, "token": token, "display_name": user.display_name}
+    def session(self, user, status):
+        token = token_urlsafe(32)
+        self.data.tokens[token] = user.id
+        self.save()
+        return Json({"user_id": user.id, "display_name": user.display_name, "token": token}, status_code=status)
 
-    def dispatch_build(self, dossier):
-        self.workers.submit(self.run_build, self.state, dossier, dossier.build)
+    def existing_replay(self, owner, path, key, body):
+        replay = self.data.replays.get(owner, {}).get(path, {}).get(key)
+        if replay is None:
+            return None
+        if replay.body != body:
+            raise ApiError(409, "idempotency_key_reuse", "This key already belongs to a different request.")
+        return Json(replay.response.model_dump())
 
-    def run_build(self, state, dossier, build):
-        def charge(units):
-            with self.lock:
-                if state is not self.state:
-                    return
-                if type(units) is not int or not 0 <= units <= MAX_BUILD_UNITS - build.spent_units:
-                    raise ValueError("Invalid provider budget debit.")
-                build.spent_units += units
-                self.persist()
+    def remember(self, owner, path, key, body, response):
+        by_path = self.data.replays.setdefault(owner, {}).setdefault(path, {})
+        by_path[key] = Replay(body=body, response=response)
+        self.save()
 
-        with self.lock:
-            if state is not self.state:
-                return
+    def active_build(self, domain):
+        entry = self.active.get(domain)
+        return entry[0] if entry else None
 
-        result = None
-        try:
-            from research import build as research_build
+    def start_build(self, request, dossier):
+        if dossier.domain not in self.active:
+            timestamp, received = request.scope["received"]
+            build = Build(self.router, dossier.domain, timestamp, received)
+            task = asyncio.create_task(self.complete(dossier, build))
+            self.active[dossier.domain] = build, task
 
-            result = research_build(dossier.domain, charge, build.started_at)
-        except Exception as error:
-            app.logger.error("Dossier research failed with %s", type(error).__name__)
+    async def complete(self, dossier, build):
+        record = await build.run()
+        # A reset/import may replace the dossier while a provider call is waiting.
+        if self.active_build(dossier.domain) is build:
+            record_completed(self.data, dossier, record)
+            self.save()
+            self.active.pop(dossier.domain)
 
-        with self.lock:
-            if state is not self.state:
-                return
-            fields, pages = result if result is not None else (None, {})
-            changes = dossier.finish(build, fields, pages)
-            state.record_changes(dossier.domain, changes)
-            self.persist()
-
-
-service = Service()
-
-
-@app.get("/health")
-def health():
-    return jsonify(status="ok")
-
-
-def browser(screen, domain="", request_host=""):
-    response = app.make_response(render_template(
-        "workspace.html", screen=screen, domain=domain, request_host=request_host,
-    ))
-    response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'"
-    )
-    return response
+    async def close(self):
+        tasks = self.cancel_builds()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if self.router is not None:
+            await self.router.aclose()
+        self.passwords.shutdown(wait=True)
+        self.storage.close()
 
 
-@app.get("/")
-def workspace():
-    return browser("list")
+class RequestTime:
+    def __init__(self, app, service):
+        self.app = app
+        self.service = service
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            scope["received"] = self.service.clock.now(), asyncio.get_running_loop().time()
+        await self.app(scope, receive, send)
 
 
-@app.get("/signup")
-def browser_signup():
-    return browser("signup")
+async def health(request):
+    return Json({"status": "ok"})
 
 
-@app.get("/login")
-def browser_login():
-    return browser("login")
-
-
-@app.get("/contested")
-def contested():
-    return browser("contested")
-
-
-@app.post("/_test/reset")
-def reset():
-    body = body_object()
-    instant = request_instant(body)
-    users = body.get("users", [])
-    if not isinstance(users, list):
-        raise malformed("users must be an array.")
-
-    identities = set()
-    emails = set()
-    seed_users = []
-    for item in users:
-        if not isinstance(item, dict):
-            raise malformed("Each seeded user must be an object.")
-        user_id = string_field(item, "id")
-        display_name = string_field(item, "display_name")
-        email, password = credentials(item)
-        if not valid_id(user_id) or user_id in identities or email in emails:
-            raise invalid("Seeded users must have unique IDs and emails.")
-        identities.add(user_id)
-        emails.add(email)
-        seed_users.append((user_id, display_name, email, password))
-
-    state = State(users={
-        email: User(user_id, email, name, hash_password(password))
-        for user_id, name, email, password in seed_users
-    })
-    with service.lock:
-        service.replace(state, instant)
-    return Response(status=204)
-
-
-@app.post("/_test/clock")
-def clock():
-    instant = request_instant(body_object())
-    with service.lock:
-        if instant < service.now():
-            raise invalid("Clock cannot move backwards.")
-        service.replace(service.state, instant)
-    return Response(status=204)
-
-
-@app.get("/_test/export")
-def export_state():
-    with service.lock:
-        return jsonify(service.state.export())
-
-
-@app.post("/_test/import")
-def import_state():
-    body = body_object()
-    try:
-        state = State.from_export(body)
-    except (KeyError, TypeError, ValueError) as error:
-        raise invalid(str(error)) from None
-    with service.lock:
-        service.replace(state, service.clock)
-    return Response(status=204)
-
-
-@app.post("/auth/signup")
-def signup():
-    body = body_object()
-    email, password = credentials(body)
-    name = string_field(body, "display_name")
+async def signup(request):
+    service = request.app.state.service
+    data = await body_object(request)
+    email = email_value(data)
+    password = get_string(data, "password")
+    display_name = name_value(data)
     if len(password) < 8:
         raise invalid("Password must contain at least 8 characters.")
-    if not 1 <= len(name) <= 100:
-        raise invalid("Display name must contain 1 to 100 characters.")
-
-    password_hash = hash_password(password)
-    with service.lock:
-        if email in service.state.users:
-            raise APIError(409, "email_taken", "Email is already registered.")
-        user = User(new_id("u_"), email, name, password_hash)
-        service.state.users[email] = user
-        return jsonify(service.open_session(user)), 201
+    if email in service.data.users:
+        raise ApiError(409, "email_taken", "This email is already registered.")
+    password_hash = await service.password_work(hash_password, password)
+    if email in service.data.users:
+        raise ApiError(409, "email_taken", "This email is already registered.")
+    user = User(id=uuid4().hex, email=email, password_hash=password_hash, display_name=display_name)
+    service.data.users[email] = user
+    return service.session(user, 201)
 
 
-@app.post("/auth/login")
-def login():
-    email, password = credentials(body_object())
+async def login(request):
+    service = request.app.state.service
+    data = await body_object(request)
+    email = email_value(data)
+    password = get_string(data, "password")
     while True:
-        with service.lock:
-            user = service.state.users.get(email)
-            if user is None:
+        user = service.data.users.get(email)
+        if user is None:
+            raise unauthenticated()
+        correct = await service.password_work(verify_password, password, user.password_hash)
+        current = service.data.users.get(email)
+        if current is None:
+            raise unauthenticated()
+        if current.password_hash == user.password_hash:
+            if not correct:
                 raise unauthenticated()
-        matches = password_matches(password, user.password_hash)
-        with service.lock:
-            if service.state.users.get(email) is not user:
-                continue
-            if not matches:
-                raise unauthenticated()
-            return jsonify(service.open_session(user))
+            return service.session(current, 200)
 
 
-def idempotency_scope(user_id):
-    key = request.headers.get("Idempotency-Key", "")
-    if not key.strip():
-        raise APIError(400, "missing_idempotency_key", "Idempotency-Key is required.")
-    if len(key) > 255:
-        raise invalid("Idempotency-Key must contain at most 255 characters.")
-    raw_path = request.environ.get("RAW_URI", request.path).partition("?")[0]
-    return user_id, raw_path, key
+async def reset(request):
+    service = request.app.state.service
+    data = await body_object(request)
+    timestamp = get_string(data, "now")
+    try:
+        _, timestamp = instant(timestamp)
+    except ValueError as error:
+        raise invalid(str(error)) from None
+    users = data.get("users", [])
+    if not isinstance(users, list):
+        raise malformed("users must be an array.")
+    seeds = {}
+    ids = set()
+    for entry in users:
+        if not isinstance(entry, dict):
+            raise malformed("Each user must be an object.")
+        user_id = get_string(entry, "id")
+        email = email_value(entry)
+        password = get_string(entry, "password")
+        display_name = name_value(entry)
+        if email in seeds or user_id in ids or not 1 <= len(user_id) <= 64:
+            raise invalid("Seed user email and identifier must be unique and valid.")
+        ids.add(user_id)
+        seeds[email] = user_id, password, display_name
+
+    hashes = await asyncio.gather(*(
+        service.password_work(hash_password, password) for _, password, _ in seeds.values()
+    ))
+    data = Snapshot.empty({
+        email: User(id=user_id, email=email, password_hash=digest, display_name=display_name)
+        for (email, (user_id, _, display_name)), digest in zip(seeds.items(), hashes, strict=True)
+    })
+    service.replace(data, timestamp)
+    return Response(status_code=204)
 
 
-def replay(scope, body):
-    prior = service.state.replays.get(scope)
-    if prior is None:
-        return None
-    prior_body, response = prior
-    if prior_body != body:
-        raise APIError(409, "idempotency_key_reuse", "This key was used with a different body.")
-    return jsonify(response), 200
+async def advance_clock(request):
+    service = request.app.state.service
+    data = await body_object(request)
+    timestamp = get_string(data, "now")
+    try:
+        service.clock.advance(timestamp)
+    except ValueError as error:
+        raise invalid(str(error)) from None
+    service.save()
+    return Response(status_code=204)
 
 
-@app.post("/dossiers")
-def create_dossier():
-    request.get_data()  # Read the body before taking the state lock.
-    with service.lock:
-        scope = idempotency_scope(service.authenticate())
-        body = body_object()
-        relevant_body = {"domain": body["domain"]} if "domain" in body else {}
-        prior = replay(scope, relevant_body)
-        if prior is not None:
-            return prior
-
-        domain = request_domain(string_field(body, "domain"))
-        dossier = service.state.dossiers.get(domain)
-        start = dossier is None
-        if start:
-            dossier = Dossier(new_id("d_"), domain, build=Build(service.now(observe=True).text))
-            service.state.dossiers[domain] = dossier
-
-        response = dossier.build_response()
-        service.state.replays[scope] = relevant_body, response
-        service.persist()
-        if start:
-            service.dispatch_build(dossier)
-        return jsonify(response), 202 if start else 200
+async def export_state(request):
+    service = request.app.state.service
+    snapshot = {"track": "dossier", "format_version": 1, "state": service.data.model_dump(mode="json", by_alias=True)}
+    return Json(snapshot, headers={"Cache-Control": "no-store"})
 
 
-def find_dossier(domain):
-    dossier = service.state.dossiers.get(request_domain(domain))
+async def import_state(request):
+    service = request.app.state.service
+    data = await body_object(request)
+    if type(data.get("format_version")) is not int:
+        raise invalid("Unrecognized dossier snapshot.")
+    try:
+        snapshot = Export.model_validate(data)
+        migrate_snapshot(snapshot.state)
+    except (ValidationError, RecursionError, ValueError):
+        raise invalid("Unrecognized or invalid dossier snapshot.") from None
+    service.replace(snapshot.state, service.clock.fixed)
+    return Response(status_code=204)
+
+
+async def create_dossier(request):
+    service = request.app.state.service
+    service.owner(request)
+    key = idempotency(request)
+    data = await body_object(request)
+    owner = service.owner(request)
+    path = "/dossiers"
+    body = {"domain": data["domain"]} if "domain" in data else {}
+    replay = service.existing_replay(owner, path, key, body)
+    if replay is not None:
+        return replay
+    domain = domain_value(get_string(body, "domain"))
+    dossier = service.data.dossiers.get(domain)
+    status = 200
+    if dossier is None:
+        dossier = Dossier(id=uuid4().hex, domain=domain)
+        service.data.dossiers[domain] = dossier
+        service.start_build(request, dossier)
+        status = 202
+    response = dossier.summary(service.active_build(domain))
+    service.remember(owner, path, key, body, response)
+    return Json(response, status_code=status)
+
+
+def get_dossier(service, path_domain):
+    domain = domain_value(path_domain)
+    dossier = service.data.dossiers.get(domain)
     if dossier is None:
         raise not_found()
     return dossier
 
 
-@app.get("/dossiers/<domain:domain>/evidence")
-def browser_evidence(domain):
-    return browser("evidence", request_domain(domain), domain)
+def route_domain(request, *, suffix=""):
+    domain = request.path_params["domain"]
+    if "/" in domain:
+        raw = request.scope.get("raw_path", b"").removeprefix(b"/dossiers/")
+        if suffix:
+            raw = raw.removesuffix(suffix.encode("ascii"))
+        if not raw or b"/" in raw:
+            raise not_found()
+    return domain
 
 
-@app.get("/dossiers/<domain:domain>/values")
-def dossier_values(domain):
-    with service.lock:
-        service.authenticate()
+async def detail_dossier(request):
+    service = request.app.state.service
+    domain = route_domain(request)
+    if wants_html(request):
+        domain_value(domain)
+        return await screen(request)
+    service.owner(request)
+    as_of = request.query_params.get("as_of")
+    at = query_time(as_of)[0] if as_of is not None else None
+    dossier = get_dossier(service, domain)
+    if at is not None:
+        record = ready_at(dossier, at)
+        if record is None:
+            raise not_found()
+        return Json(historical_dossier(dossier, record, at), headers={"Vary": "Accept"})
+    return Json(
+        dossier.current(service.active_build(dossier.domain), detail=True),
+        headers={"Vary": "Accept"},
+    )
+
+
+async def refresh_dossier(request):
+    service = request.app.state.service
+    domain = route_domain(request, suffix="/refresh")
+    owner = service.owner(request)
+    key = idempotency(request)
+    # The decoded path preserves domain spelling before domain normalization.
+    path = request.scope["path"]
+    replay = service.existing_replay(owner, path, key, {})
+    if replay is not None:
+        return replay
+    dossier = get_dossier(service, domain)
+    service.start_build(request, dossier)
+    response = dossier.summary(service.active_build(dossier.domain))
+    service.remember(owner, path, key, {}, response)
+    return Json(response, status_code=202)
+
+
+def query_time(value):
+    try:
+        return instant(value)
+    except ValueError as error:
+        raise invalid(str(error)) from None
+
+
+async def dossier_values(request):
+    service = request.app.state.service
+    domain = route_domain(request, suffix="/values")
+    service.owner(request)
+    try:
+        date = day(request.query_params.get("true_at")).isoformat()
+    except ValueError as error:
+        raise invalid(str(error)) from None
+    at, label = query_time(request.query_params.get("as_of", service.clock.now()))
+    dossier = get_dossier(service, domain)
+    if ready_at(dossier, at) is None:
+        raise not_found()
+    return Json({"domain": dossier.domain, "true_at": date, "as_of": label, "fields": effective_values(dossier, date, at)})
+
+
+async def dossier_history(request):
+    service = request.app.state.service
+    domain = route_domain(request, suffix="/history")
+    service.owner(request)
+    dossier = get_dossier(service, domain)
+    return Json({"domain": dossier.domain, "fields": {
+        field: [entry.model_dump() for entry in dossier.history[field]] for field in PROFILE_FIELDS
+    }})
+
+
+async def changes_feed(request):
+    service = request.app.state.service
+    service.owner(request)
+    since = query_integer(request, "since", 0, 0)
+    limit = query_integer(request, "limit", 50, 1, 200)
+    page = service.data.changes[since:since + limit]
+    return Json({
+        "changes": [entry.model_dump(by_alias=True) for entry in page],
+        "has_more": since + limit < len(service.data.changes),
+    })
+
+
+async def list_dossiers(request):
+    service = request.app.state.service
+    service.owner(request)
+    limit = query_integer(request, "limit", 50, 1, 200)
+    offset = query_integer(request, "offset", 0, 0)
+    query = request.query_params.get("q", "").casefold()
+    rows = []
+    for domain, dossier in sorted(service.data.dossiers.items()):
+        row = dossier.current(service.active_build(domain), detail=False)
+        if query in domain.casefold() or query in (row["legal_name"] or "").casefold():
+            rows.append(row)
+    return Json({"dossiers": rows[offset:offset + limit], "has_more": offset + limit < len(rows)})
+
+
+def wants_html(request):
+    for entry in request.headers.get("Accept", "").split(","):
+        media, *parameters = entry.split(";")
+        if media.strip().lower() != "text/html":
+            continue
+        for param in parameters:
+            key, _, value = param.partition("=")
+            if key.strip().lower() == "q":
+                try:
+                    return float(value) > 0
+                except ValueError:
+                    return False
+        return True
+    return False
+
+
+async def screen(request):
+    return FileResponse(ASSETS / "index.html", media_type="text/html; charset=utf-8", headers={"Vary": "Accept"})
+
+
+async def evidence_screen(request):
+    domain = request.path_params["domain"]
+    if "/" in domain:
+        raw = request.scope.get("raw_path", b"").removeprefix(b"/dossiers/").removesuffix(b"/evidence")
+        if not raw or b"/" in raw:
+            raise not_found()
+    domain_value(domain)
+    return await screen(request)
+
+
+def create_app():
+    @asynccontextmanager
+    async def lifespan(app):
         try:
-            true_at = check_date(request.args.get("true_at"))
-        except ValueError:
-            raise invalid("true_at must be a valid YYYY-MM-DD date.") from None
-        requested_as_of = as_of_parameter()
-        instant = requested_as_of or service.now()
-        dossier = find_dossier(domain)
-        values = dossier.timeline.values(instant, true_at)
-        if values is None:
-            raise not_found()
-        if requested_as_of is None and service.clock is None:
-            service.observed_clock = instant
-            service.persist()
-        return jsonify(domain=dossier.domain, true_at=true_at, as_of=instant.text, fields=values)
+            yield
+        finally:
+            await app.state.service.close()
 
-
-@app.get("/dossiers/<domain:domain>/history")
-def dossier_history(domain):
-    with service.lock:
-        service.authenticate()
-        dossier = find_dossier(domain)
-        return jsonify(domain=dossier.domain, fields=dossier.timeline.history)
-
-
-@app.get("/dossiers/<domain:domain>")
-def dossier_details(domain):
-    if any(media.lower() == "text/html" and quality > 0 for media, quality in request.accept_mimetypes):
-        return browser("detail", request_domain(domain), domain)
-    with service.lock:
-        service.authenticate()
-        instant = as_of_parameter()
-        dossier = find_dossier(domain)
-        if instant is None:
-            return jsonify(dossier.view())
-        snapshot = dossier.timeline.as_of(instant)
-        if snapshot is None:
-            raise not_found()
-        active = dossier.build
-        if active is not None and Instant.parse(active.started_at) <= instant:
-            snapshot["spent_units"] += active.spent_units
-        return jsonify(dossier_id=dossier.dossier_id, domain=dossier.domain, state="ready", **snapshot)
-
-
-@app.post("/dossiers/<domain:domain>/refresh")
-def refresh_dossier(domain):
-    with service.lock:
-        scope = idempotency_scope(service.authenticate())
-        prior = replay(scope, {})
-        if prior is not None:
-            return prior
-
-        dossier = find_dossier(domain)
-        start = dossier.build is None
-        if start:
-            dossier.build = Build(service.now(observe=True).text)
-        response = dossier.build_response()
-        service.state.replays[scope] = {}, response
-        service.persist()
-        if start:
-            service.dispatch_build(dossier)
-        return jsonify(response), 202
-
-
-def list_parameter(name, default, maximum=None):
-    value = request.args.get(name)
-    if value is None:
-        return default
-    if DECIMAL_DIGITS.fullmatch(value) is None:
-        raise invalid(f"{name} must use decimal digits.")
-    digits = value.lstrip("0") or "0"
-    if maximum is not None:
-        if len(digits) > len(str(maximum)) or not 1 <= int(digits) <= maximum:
-            raise invalid(f"{name} must be between 1 and {maximum}.")
-        return int(digits)
-    # A larger offset can only select an empty page.
-    return int(digits[:20])
-
-
-@app.get("/changes")
-def change_feed():
-    with service.lock:
-        service.authenticate()
-        since = list_parameter("since", 0)
-        limit = list_parameter("limit", 50, 200)
-        changes = service.state.changes
-        start = bisect_right(changes, since, key=lambda entry: entry["seq"])
-        return jsonify(changes=changes[start:start + limit], has_more=start + limit < len(changes))
-
-
-@app.get("/dossiers")
-def list_dossiers():
-    with service.lock:
-        service.authenticate()
-        limit = list_parameter("limit", 50, 200)
-        offset = list_parameter("offset", 0)
-        query = request.args.get("q", "").casefold()
-        summaries = []
-        for domain, dossier in sorted(service.state.dossiers.items()):
-            name = dossier.fields["legal_name"]["value"]
-            if query not in domain.casefold() and (name is None or query not in name.casefold()):
-                continue
-            summary = dossier.build_response()
-            summary["legal_name"] = name
-            summary["researched_at"] = dossier.researched_at
-            summary["spent_units"] = dossier.current_spend
-            summaries.append(summary)
-
-        page = summaries[offset:offset + limit]
-        has_more = offset + limit < len(summaries)
-    return jsonify(dossiers=page, has_more=has_more)
+    app = Starlette(
+        routes=[
+            Route("/", screen),
+            Route("/login", screen),
+            Route("/signup", screen),
+            Route("/contested", screen),
+            Route("/health", health),
+            Route("/_test/reset", reset, methods=["POST"]),
+            Route("/_test/clock", advance_clock, methods=["POST"]),
+            Route("/_test/export", export_state),
+            Route("/_test/import", import_state, methods=["POST"]),
+            Route("/auth/signup", signup, methods=["POST"]),
+            Route("/auth/login", login, methods=["POST"]),
+            Route("/changes", changes_feed),
+            Route("/dossiers", list_dossiers),
+            Route("/dossiers", create_dossier, methods=["POST"]),
+            Route("/dossiers/{domain:path}/refresh", refresh_dossier, methods=["POST"]),
+            Route("/dossiers/{domain:path}/evidence", evidence_screen),
+            Route("/dossiers/{domain:path}/history", dossier_history),
+            Route("/dossiers/{domain:path}/values", dossier_values),
+            Route("/dossiers/{domain:path}", detail_dossier),
+            Mount("/assets", app=StaticFiles(directory=ASSETS)),
+        ],
+        exception_handlers={ApiError: api_error, HTTPException: http_error},
+        lifespan=lifespan,
+    )
+    app.router.redirect_slashes = False
+    app.state.service = Service()
+    app.add_middleware(RequestTime, service=app.state.service)
+    return app
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")))
+    import uvicorn
+
+    uvicorn.run(create_app(), host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), access_log=False)

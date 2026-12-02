@@ -1,54 +1,63 @@
-"""Normalize page ownership and resolve bounded chains of original material."""
+"""Resolve publisher identities without changing provider URLs or citation text."""
 
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from state import normalized_domain
 
-def normalized_domain(value):
-    from state import normalize_domain
 
-    if not isinstance(value, str):
-        return None
+def domain_or_none(value):
     try:
-        return normalize_domain(value)
-    except ValueError:
+        return normalized_domain(value)
+    except (AttributeError, ValueError):
         return None
+
+
+def url_key(url):
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return None
+        port = parts.port
+    except (TypeError, ValueError):
+        return None
+    if (parts.scheme, port) in {("http", 80), ("https", 443)}:
+        port = None
+    return parts.scheme, parts.hostname, port, parts.path or "/", parts.query
 
 
 def url_host(url):
-    try:
-        parts = urlsplit(url)
-        return normalized_domain(parts.hostname) if parts.scheme in ("http", "https") else None
-    except (TypeError, ValueError):
-        return None
+    key = url_key(url)
+    return domain_or_none(key[1]) if key else None
 
 
 @dataclass(frozen=True)
 class Lineage:
-    registrant: str
-    first: str | None
+    url: str
+    host: str | None
+    registrant: str | None
+    first_publisher: str | None
     original: str | None
-    lookalike: bool
+    explicit_own: bool
 
+    @classmethod
+    def read(cls, url, header):
+        host = url_host(url)
+        registrant = domain_or_none(header.get("Registrant")) or host
+        first = domain_or_none(header.get("First-Published-By"))
+        canonical = header.get("Canonical")
+        original = canonical if url_key(canonical) and url_key(canonical) != url_key(url) else None
+        return cls(url, host, registrant, first, original, header.get("Kind") == "own")
 
-def page_lineage(url, headers):
-    host = url_host(url)
-    registrant = normalized_domain(headers.get("Registrant")) or host
-    first = normalized_domain(headers.get("First-Published-By"))
-    canonical = headers.get("Canonical")
-    original = canonical if not first and canonical != url and url_host(canonical) else None
-    lookalike = headers.get("Kind") == "own" and registrant != host
-    return Lineage(registrant, first, original, lookalike)
+    def authority_kind(self, domain, kind):
+        return "aggregator" if kind == "own" and self.registrant != domain else kind
 
-
-def page_origin(company, url, pages, remaining=3):
-    lineage = pages.get(url)
-    if lineage is None:
-        return url_host(url)
-    if lineage.first:
-        return lineage.first
-    if lineage.original:
-        if remaining:
-            return page_origin(company, lineage.original, pages, remaining - 1)
-        return url_host(lineage.original)
-    return company if lineage.lookalike else lineage.registrant
+    def origin(self, domain, pages, hops=0):
+        if self.first_publisher:
+            return self.first_publisher
+        if self.original:
+            next_page = pages.get(url_key(self.original)) if hops < 3 else None
+            return next_page.origin(domain, pages, hops + 1) if next_page else url_host(self.original)
+        if self.explicit_own and self.registrant != self.host:
+            return domain
+        return self.registrant

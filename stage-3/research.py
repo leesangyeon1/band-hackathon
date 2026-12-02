@@ -1,233 +1,255 @@
-"""Discover evidence and render its pages through Nimble via WebRouter."""
+"""Asynchronous Nimble research with a per-build ledger and budget."""
 
 import asyncio
 import os
-import time
-from collections import defaultdict
-from enum import Enum, auto
 from urllib.parse import urlsplit
 
-from web_router import AsyncWebRouter, Budget, Provider
-from web_router.exceptions import DeadlineExceededError, ProviderError, WebRouterError
+from pydantic_core import to_jsonable_python
+from web_router import BudgetExceededError, ConfigurationError, ExtractFailedError, WebRouterError
 
-from candidates import page_candidates, page_metadata, select_fields
-from evidence import FIELD_NAMES
-
-UNIT_LIMIT = 80
-LITE_SEARCH = 1
-RENDERED_EXTRACT = 3
-RESEARCH = 25
-LIVE_REQUEST_SECONDS = 32
-LIVE_BUILD_SECONDS = 292
-MOCK_EXACT_SECONDS = 12
-MOCK_REQUEST_SECONDS = 3
-RENDER_CONCURRENCY = 16
-MAX_RATE_ATTEMPTS = 4
-FIELD_TYPES = {"founded_year": "integer", "funding_total": "integer"}
-QUERY_TERMS = (
-    "official company legal registration headquarters CEO founded",
-    "company employee headcount equity funding registry press coverage",
-    "executive leadership chief financial officer CFO COO CTO company management team",
-)
+from candidates import PageEvidence, named_claims
+from provider import NimbleRouter, track_attempts
+from state import BuildRecord, ResearchCall
+from support import FIELDS
 
 
-class Outcome(Enum):
-    ANSWERED = auto()
-    REFUSED = auto()
-    UNANSWERED = auto()
-    SKIPPED = auto()
+PROVIDER = "nimble"
+BUDGET = 80
+RESEARCH_COST = 25
+RENDER_COST = 3
+SEARCH_COST = {"lite": 1, "fast": 5, "deep": 15}
+TOPICS = {
+    "legal_name": "legal name company registry registered entity",
+    "hq_city": "headquarters location head office",
+    "ceo": "CEO chief executive leadership team",
+    "founded_year": "founded founding company history",
+    "headcount_range": "employees headcount staff",
+    "funding_total": "total funding equity investment raised",
+    "executives": "executive leadership chief financial operating technology officer CFO COO CTO",
+}
+CLAIM_SCHEMA = {
+    "type": "object",
+    "properties": {
+        name: {
+            "type": "object",
+            "properties": {
+                "value": {"type": "integer" if name in ("founded_year", "funding_total") else "string"},
+                "citation": {
+                    "type": "object",
+                    "properties": {"url": {"type": "string"}, "excerpt": {"type": "string"}},
+                    "required": ["url", "excerpt"],
+                },
+            },
+            "required": ["value", "citation"],
+        }
+        for name in FIELDS
+    },
+}
 
 
-def _http_status(error):
-    original = error.original
-    return getattr(original, "status_code", None) or getattr(
-        getattr(original, "response", None), "status_code", None,
-    )
+def is_live_provider():
+    location = os.environ.get("NIMBLE_BASE_URL")
+    return not location or urlsplit(location).hostname == "sdk.nimbleway.com"
 
 
-def _live_provider():
-    base = os.environ.get("NIMBLE_BASE_URL")
-    return base is None or urlsplit(base).hostname == "sdk.nimbleway.com"
+def web_router():
+    return NimbleRouter(live=is_live_provider())
 
 
-class ResearchBudget:
-    """Reserve the maximum charge before concurrent provider attempts start."""
-
-    def __init__(self, charge, live):
-        self.charge = charge
-        self.live = live
-        self.end = time.monotonic() + LIVE_BUILD_SECONDS
-        self.spent = 0
-        self.reserved = 0
-        self.succeeded = False
-
-    @property
-    def available(self):
-        return UNIT_LIMIT - self.spent - self.reserved
-
-    def _record(self, units, answered):
-        self.reserved -= units
-        self.spent += units
-        self.charge(units)
-        self.succeeded |= answered
-
-    async def call(self, units, operation, *, rendered=False):
-        if units > self.available:
-            return None, Outcome.SKIPPED
-        if self.live and time.monotonic() + LIVE_REQUEST_SECONDS > self.end:
-            return None, Outcome.SKIPPED
-        self.reserved += units
-        charged = False
-        try:
-            for attempt in range(MAX_RATE_ATTEMPTS):
-                if self.live and time.monotonic() + LIVE_REQUEST_SECONDS > self.end:
-                    return None, Outcome.SKIPPED
-                try:
-                    value = await operation()
-                except ProviderError as error:
-                    status = _http_status(error)
-                    if status == 429 and attempt + 1 < MAX_RATE_ATTEMPTS:
-                        await asyncio.sleep(1.05)
-                        continue
-                    if rendered and (status == 404 or (status is None and error.original is None)):
-                        # A single-URL extract with a reported missing page still costs units.
-                        self._record(units, answered=True)
-                        charged = True
-                        return None, Outcome.ANSWERED
-                    if status is not None:
-                        return None, Outcome.REFUSED
-                    self._record(units, answered=False)
-                    charged = True
-                    return None, Outcome.UNANSWERED
-                except DeadlineExceededError as error:
-                    if error.__cause__ is None:
-                        return None, Outcome.SKIPPED
-                    self._record(units, answered=False)
-                    charged = True
-                    return None, Outcome.UNANSWERED
-                except WebRouterError:
-                    return None, Outcome.SKIPPED
-                self._record(units, answered=True)
-                charged = True
-                return value, Outcome.ANSWERED
-        finally:
-            if not charged:
-                self.reserved -= units
-        return None, Outcome.REFUSED
-
-
-async def _search(router, budget, query, seconds, *, exact=False):
-    async def request():
-        return await router.search(
-            query, search_depth="lite", max_results=10,
-            budget=Budget(time_limit_s=seconds),
-        )
-
-    results, outcome = await budget.call(LITE_SEARCH, request)
-    if exact and outcome in (Outcome.UNANSWERED, Outcome.REFUSED):
-        results, _ = await budget.call(LITE_SEARCH, request)
-    return results.urls if results is not None else []
-
-
-def _research_schema():
-    return {
-        "type": "object",
-        "properties": {
-            name: {"type": [FIELD_TYPES.get(name, "string"), "null"]}
-            for name in FIELD_NAMES
-        },
-        "required": list(FIELD_NAMES),
-        "additionalProperties": False,
-    }
-
-
-async def _read_job(job, budget):
-    if not budget.live:
-        return await job.aresult(timeout=5)
-    while time.monotonic() + 2 * LIVE_REQUEST_SECONDS < budget.end:
-        progress = await job.astatus()
-        if progress.is_terminal:
-            return progress.response
-        await asyncio.sleep(2)
-    return None
-
-
-async def _research_urls(router, budget, domain):
-    job, _ = await budget.call(RESEARCH, lambda: router.submit_research(
-        f"Research the registered name, headquarters, chief executive, founding year, "
-        f"headcount and total equity funding for {domain}. Cite each claim's page.",
-        output_schema=_research_schema(),
-    ))
-    if job is None:
-        return []
-    try:
-        answer = await _read_job(job, budget)
-    except WebRouterError:
-        return []
-    if answer is None:
-        return []
-    # A research claim is discovery evidence. Its page is read even when the claim is unsupported.
-    return [citation.url for citation in answer.citations if citation.field and citation.url]
-
-
-def _valid_url(url):
+def source_key(url):
     try:
         parts = urlsplit(url)
-        return parts.scheme in ("http", "https") and bool(parts.hostname)
-    except ValueError:
-        return False
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return None
+        port = parts.port
+    except (TypeError, ValueError):
+        return None
+    if (parts.scheme, port) in {("http", 80), ("https", 443)}:
+        port = None
+    return parts.scheme, parts.hostname, port, parts.path or "/", parts.query
 
 
-async def _render(router, budget, url, seconds):
-    response, _ = await budget.call(
-        RENDERED_EXTRACT,
-        lambda: router.extract(
-            url, provider_options={"render": True}, budget=Budget(time_limit_s=seconds),
-        ),
-        rendered=True,
+def round_robin(result_sets):
+    return (
+        responses[index]
+        for index in range(max(map(len, result_sets), default=0))
+        for responses in result_sets
+        if index < len(responses)
     )
-    return response.documents if response is not None else []
 
 
-async def _build(domain, charge, retrieved_at):
-    live = _live_provider()
-    budget = ResearchBudget(charge, live)
-    exact_seconds = LIVE_REQUEST_SECONDS if live else MOCK_EXACT_SECONDS
-    seconds = LIVE_REQUEST_SECONDS if live else MOCK_REQUEST_SECONDS
-    by_field = defaultdict(list)
-    versions = {}
+def response_payload(response):
+    if response.raw is not None:
+        return to_jsonable_python(response.raw)
+    return response.model_dump(mode="json")
 
-    async with AsyncWebRouter(
-        Provider.NIMBLE,
-        provider_config={"nimble": {"timeout": exact_seconds, "max_retries": 0}},
-    ) as router:
-        exact, research, *additional = await asyncio.gather(
-            _search(router, budget, domain, exact_seconds, exact=True),
-            _research_urls(router, budget, domain),
-            *(_search(router, budget, f"{domain} {terms}", seconds) for terms in QUERY_TERMS),
-        )
-        urls = list(dict.fromkeys(url for url in (
-            *research, *exact, *(url for result in additional for url in result),
-        ) if _valid_url(url)))
-        rendered_at = 0
-        while rendered_at < len(urls) and budget.available >= RENDERED_EXTRACT:
-            count = min(RENDER_CONCURRENCY, budget.available // RENDERED_EXTRACT)
-            pages = await asyncio.gather(*(
-                _render(router, budget, url, seconds)
-                for url in urls[rendered_at:rendered_at + count]
+
+class Build:
+    def __init__(self, router, domain, timestamp, received):
+        self.router = router
+        self.domain = domain
+        self.timestamp = timestamp
+        self.deadline = received + 292
+        self.live = is_live_provider()
+        self.evidence = PageEvidence(domain, timestamp)
+        self.company_name = domain.split(".")[0].replace("-", " ")
+        self.calls = []
+        self.spent = 0
+        self.reserved = 0
+        self.answered = False
+        self.extracted = set()
+
+    @property
+    def remaining(self):
+        return BUDGET - self.spent - self.reserved
+
+    def call_timeout(self):
+        left = self.deadline - asyncio.get_running_loop().time()
+        if self.live and left < 30:
+            return 0
+        return max(0, left)
+
+    def begin(self, operation, target, units, depth=None):
+        seconds = self.call_timeout()
+        if not seconds or units > self.remaining:
+            return None, seconds
+        call = ResearchCall(operation=operation, provider=PROVIDER, input=target, depth=depth, status="pending")
+        self.calls.append(call)
+        self.reserved += units
+        return call, seconds
+
+    def end(self, call, units, status, *, charged=True, http_status=None, payload=None):
+        self.reserved -= units
+        call.status = status
+        call.units = units if charged else 0
+        call.http_status = http_status
+        call.response = payload
+        self.spent += call.units
+        if status in ("answered", "no_page", "run_started"):
+            self.answered = True
+
+    def error(self, call, units, error):
+        status = getattr(error, "status_code", None)
+        if isinstance(error, ExtractFailedError) and not error.call_errors:
+            self.end(
+                call, units, "no_page", http_status=status,
+                payload=[item.model_dump(mode="json") for item in error.url_failures],
+            )
+        elif status is not None:
+            self.end(call, units, "refused", charged=False, http_status=status)
+        elif isinstance(error, (BudgetExceededError, ConfigurationError)):
+            self.end(call, units, "unavailable", charged=False)
+        else:
+            self.end(call, units, "unanswered")
+
+    async def search(self, query, depth):
+        units = SEARCH_COST[depth]
+        call, seconds = self.begin("search", query, units, depth)
+        if call is None:
+            return None
+        try:
+            # Apply a transport timeout without WebRouter's latency-estimate admission rule.
+            with track_attempts(call):
+                async with asyncio.timeout(seconds):
+                    result = await self.router.search(query, max_results=10, search_depth=depth, data_apis=False)
+        except (WebRouterError, TimeoutError) as error:
+            self.error(call, units, error)
+            return None
+        self.end(call, units, "answered", payload=response_payload(result))
+        return result.results
+
+    async def extract(self, url):
+        call, seconds = self.begin("extract", url, RENDER_COST)
+        if call is None:
+            return None
+        try:
+            with track_attempts(call):
+                async with asyncio.timeout(seconds):
+                    result = await self.router.extract(
+                        url, format="markdown", provider_options={"render": True}, data_apis=False
+                    )
+        except (WebRouterError, TimeoutError) as error:
+            self.error(call, RENDER_COST, error)
+            return None
+        self.end(call, RENDER_COST, "answered", payload=response_payload(result))
+        return result.documents
+
+    async def research(self):
+        query = f"Find evidence for {self.domain} for {', '.join(FIELDS)}. Cite a verbatim supporting sentence for each value."
+        call, seconds = self.begin("research", query, RESEARCH_COST)
+        if call is None:
+            return
+        try:
+            with track_attempts(call):
+                async with asyncio.timeout(seconds):
+                    job = await self.router.submit_research(query, output_schema=CLAIM_SCHEMA)
+        except (WebRouterError, TimeoutError) as error:
+            self.error(call, RESEARCH_COST, error)
+            return
+        self.end(call, RESEARCH_COST, "run_started", payload={"job_id": job.job_id})
+        if not self.live:
+            job.poll_interval = 0.2
+            job.poll_max_interval = 0.8
+        seconds = max(0, self.deadline - asyncio.get_running_loop().time())
+        try:
+            with track_attempts(call):
+                answer = await job.aresult(timeout=seconds if self.live else min(seconds, 25))
+        except (WebRouterError, TimeoutError) as error:
+            call.response["result_status"] = "unavailable"
+            call.response["result_http_status"] = getattr(error, "status_code", None)
+            return
+        call.status = "answered"
+        call.response["result"] = response_payload(answer)
+        claims = named_claims(answer.raw, answer.structured)
+        return [url for _, _, url, _ in claims] + [citation.url for citation in answer.citations]
+
+    async def gather_pages(self, urls, *, reserve=0):
+        candidates = {}
+        for url in urls:
+            key = source_key(url)
+            if key is not None and key not in self.extracted:
+                candidates.setdefault(key, url)
+        limit = max(0, (self.remaining - reserve) // RENDER_COST)
+        selected = list(candidates.items())[:limit]
+        self.extracted.update(key for key, _ in selected)
+        groups = await asyncio.gather(*(self.extract(url) for _, url in selected))
+        for group in groups:
+            for page in group or ():
+                self.extracted.add(source_key(page.url))
+                self.evidence.page(page.url, page.content, PROVIDER)
+
+    async def gather(self):
+        initial = await self.search(self.domain, "lite")
+        if initial is None:
+            initial = await self.search(self.domain, "fast")
+        profile = await self.search(f"{self.domain} {self.company_name} company profile", "lite")
+        discovery = [page.url for page in round_robin([initial or [], profile or []])]
+        reserve = RESEARCH_COST + RENDER_COST
+        await self.gather_pages(discovery, reserve=reserve)
+        missing = self.evidence.missing()
+        if self.evidence.needs_leadership():
+            missing.append("executives")
+        if missing and self.remaining > reserve:
+            targeted = await asyncio.gather(*(
+                self.search(f"{self.domain} {self.company_name} {TOPICS[field]}", "lite")
+                for field in missing
             ))
-            rendered_at += count
-            for page in (doc for result in pages for doc in result):
-                metadata = page_metadata(domain, page.url, page.content)
-                versions[page.url] = metadata["true_from"]
-                for field, candidate in page_candidates(
-                    domain, page.url, page.content, "nimble", retrieved_at, metadata,
-                ):
-                    by_field[field].append(candidate)
+            discovery.extend(page.url for page in round_robin([result or [] for result in targeted]))
+            await self.gather_pages(discovery, reserve=reserve)
+        if self.remaining >= reserve:
+            references = await self.research()
+            await self.gather_pages(references or [])
+        await self.gather_pages(discovery)
 
-    return (select_fields(by_field), versions) if budget.succeeded else None
-
-
-def build(domain, charge, retrieved_at):
-    """Build one dossier with its candidate set, or fail when no provider answered."""
-    return asyncio.run(_build(domain, charge, retrieved_at))
+    async def run(self):
+        if self.router is not None:
+            await self.gather()
+        fields = self.evidence.fields() if self.answered else None
+        return BuildRecord(
+            time=self.timestamp,
+            outcome="ready" if self.answered else "failed",
+            spent_units=self.spent,
+            calls=self.calls,
+            fields=fields,
+            versions=self.evidence.versions(fields) if fields is not None else [],
+        )

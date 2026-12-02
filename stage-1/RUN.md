@@ -1,14 +1,25 @@
 # Run Dossier Stage 1
 
-From the `stage-1` directory, build and start the service with Docker.
+From this directory, build and start the service in one container:
 
 ```sh
-docker build -t dossier-stage-1 . && docker run --rm \
-  -p 8080:8080 -e PORT=8080 \
-  -e NIMBLE_API_KEY -e NIMBLE_BASE_URL \
-  dossier-stage-1
+docker build -t dossier-stage-1 . && \
+docker run --rm --name dossier-stage-1 --cpus=2 --memory=3g \
+  -e PORT=8080 -e NIMBLE_API_KEY -e NIMBLE_BASE_URL \
+  -p 127.0.0.1:8080:8080 dossier-stage-1
 ```
 
-The service listens on `0.0.0.0` and uses `8080` when `PORT` is unset. Verify it is ready with `curl -fsS http://localhost:8080/health`.
+Check the published port from another terminal:
 
-For research, supply `NIMBLE_API_KEY` in the shell that runs Docker. For a mock provider, also supply `NIMBLE_BASE_URL` with a URL reachable from the container. Leave `NIMBLE_BASE_URL` unset for the live Nimble endpoint. The service stores state in memory for the life of the container.
+```sh
+curl --fail http://127.0.0.1:8080/health
+```
+
+The health response is `{"status":"ok"}`. To research companies, provide `NIMBLE_API_KEY` in the
+launch environment. Set `NIMBLE_BASE_URL` there to select a local Nimble endpoint. With a key and
+no override, WebRouter uses Nimble's default endpoint. Health and account operations work without
+a key.
+
+The service keeps state in one process. Use the test export endpoint before stopping the container
+if you need to move state into another instance. Export files contain session tokens and password
+hashes and should be kept private.

@@ -1,24 +1,28 @@
 # Run Dossier Stage 4
 
-From the `stage-4` directory, build and start the service with Docker.
+Run the following commands from this directory to build and start the service in one container.
 
 ```sh
-docker build -t dossier-stage-4 . && docker run --name dossier-stage-4 \
-  -p 8080:8080 -e PORT=8080 \
-  -e NIMBLE_API_KEY -e NIMBLE_BASE_URL \
-  dossier-stage-4
+docker build -t dossier-stage-4 . && \
+docker run --name dossier-stage-4 --cpus=2 --memory=3g \
+  -e PORT=8080 -e NIMBLE_API_KEY -e NIMBLE_BASE_URL \
+  -p 127.0.0.1:8080:8080 dossier-stage-4
 ```
 
-The service listens on `0.0.0.0` and uses `8080` when `PORT` is unset. Verify it is ready with `curl -fsS http://localhost:8080/health`.
+Check the published port from another terminal.
 
-Open `http://localhost:8080/` to sign up, research a company, and read its sources. The dossier route also serves JSON to authenticated API clients. The browser interface and all of its assets are included in the image.
+```sh
+curl --fail http://127.0.0.1:8080/health
+```
 
-For research, supply `NIMBLE_API_KEY` in the shell that runs Docker. For a mock provider, also supply `NIMBLE_BASE_URL` with a URL reachable from the container. Leave `NIMBLE_BASE_URL` unset for the live Nimble endpoint.
+The health response is `{"status":"ok"}`. To research companies, provide `NIMBLE_API_KEY` in the
+launch environment. Set `NIMBLE_BASE_URL` there to select a local Nimble endpoint. With a key and
+no override, WebRouter uses Nimble's default endpoint. Health and account operations work without
+a key.
 
-The state file is private and lives at `/var/lib/dossier/state.json` inside the container. `docker restart dossier-stage-4` restarts the same container and preserves completed state. After an abrupt stop, interrupted builds settle as failed. Their spending includes recorded charges and any outstanding reservations. The next refresh starts a new build.
+Open `http://127.0.0.1:8080/` in a browser to sign up and research a domain.
+The browser uses assets served from the container. It uses the same dossier API as other clients.
 
-The authenticated API provides `?as_of=` on dossier detail, `/dossiers/{domain}/values?true_at=`, `/dossiers/{domain}/history`, and `/changes`. The browser retains the Stage 2 screens.
-
-Submit up to 50 companies through authenticated `POST /batches` with an `Idempotency-Key` and a JSON body containing `domains` and `budget_units`. The response gives the batch ID. The creating account can read its progress and spending with `GET /batches/{id}`.
-
-The import endpoint accepts exports from Stages 1 through 4 and preserves accounts, bearer sessions, dossiers, and completed write responses. Stage 3 exports retain their timelines and change feed. Stage 1 exports retain selected excerpts. Frozen Stage 2 exports retain the last ready candidate set and its recorded publication dates. Stage 1 and Stage 2 therefore supply a recoverable baseline from the last ready build.
+The service keeps its state in SQLite on the container filesystem. To restart a stopped
+container with its data intact, run `docker start dossier-stage-4`. Use the test export and
+import endpoints to move state between containers. Exports contain session tokens and password hashes.

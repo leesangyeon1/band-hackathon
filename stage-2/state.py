@@ -1,294 +1,275 @@
-"""Dossier state and migration of portable snapshots."""
+"""State that survives a snapshot, separate from active tasks and the test clock."""
 
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-import hashlib
-import hmac
+from datetime import UTC, datetime
+from hashlib import scrypt
+from hmac import compare_digest
+from secrets import token_bytes
+from typing import Annotated, Literal
 import re
-import secrets
 
-from candidates import empty_fields, select_fields, upgrade_legacy_fields
-from evidence import FIELD_NAMES, supported_value
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, model_validator
 
-RESULT_STATES = {"ready", "failed"}
-HEADCOUNT_RANGES = {
-    "1-10", "11-50", "51-200", "201-500", "501-1000", "1001-5000",
-    "5001-10000", "10001+",
-}
-DOMAIN_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-EMAIL = re.compile(r"[^@\s]+@[^@\s]+")
-PASSWORD_HASH = re.compile(r"[0-9a-f]{32}:[0-9a-f]{128}")
-TIMESTAMP = re.compile(
-    r"(?P<seconds>[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2})"
-    r"(?:\.(?P<fraction>[0-9]+))?(?P<offset>[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+from support import FIELDS, HEADCOUNTS
+
+
+LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+EMAIL = re.compile(r"[^\s@]+@[^\s@]+")
+RFC3339 = re.compile(
+    r"(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})[Tt]"
+    r"(?P<time>[0-9]{2}:[0-9]{2}:[0-9]{2})"
+    r"(?P<fraction>\.[0-9]+)?(?P<offset>[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
+IDENTIFIER = Annotated[str, StringConstraints(min_length=1, max_length=64)]
+TOKEN = re.compile(r"[A-Za-z0-9_-]+")
+PASSWORD_HASH = re.compile(r"[0-9a-f]{32}:[0-9a-f]{64}")
+COUNTS = {name for _, name in HEADCOUNTS} | {"10001+"}
 
 
-def normalize_domain(value):
-    return validate_hostname(value.strip().lower().removesuffix(".").removeprefix("www."))
+def unknown_fields():
+    return {
+        name: {"value": None, "status": "unknown", "citations": [], "candidates": []}
+        for name in FIELDS
+    }
 
 
-def validate_hostname(domain):
+def valid_hostname(domain):
     labels = domain.split(".")
-    if len(domain) > 253 or len(labels) < 2 or not all(map(DOMAIN_LABEL.fullmatch, labels)):
-        raise ValueError("Domain must be a valid host name.")
+    return len(domain) <= 253 and len(labels) >= 2 and all(LABEL.fullmatch(label) for label in labels)
+
+
+def normalized_domain(value):
+    domain = value.strip().lower().removesuffix(".").removeprefix("www.")
+    if not valid_hostname(domain):
+        raise ValueError("Domain must be a host name.")
     return domain
 
 
-@dataclass(frozen=True, order=True)
-class Instant:
-    seconds: datetime
-    fraction: str
-    text: str = field(compare=False)
-
-    @classmethod
-    def parse(cls, value):
-        match = TIMESTAMP.fullmatch(value)
-        if match is None:
-            raise ValueError("A timestamp must use RFC 3339 with an offset.")
-        seconds = match["seconds"].upper()
-        offset = match["offset"].upper().replace("Z", "+00:00")
-        fraction = match["fraction"] or ""
-        timestamp = f"{seconds}.{fraction}{offset}" if fraction else f"{seconds}{offset}"
-        try:
-            dt = datetime.fromisoformat(seconds + offset)
-            utc_seconds = dt.astimezone(timezone.utc)
-        except (ValueError, OverflowError) as error:
-            raise ValueError("A timestamp must represent a valid date and time.") from error
-        return cls(utc_seconds, fraction.rstrip("0"), timestamp)
+def instant(value):
+    match = RFC3339.fullmatch(value)
+    if not match:
+        raise ValueError("Use an RFC 3339 timestamp with an offset.")
+    date, time, fraction, offset = match.groups()
+    canonical = f"{date}T{time}"
+    offset = "+00:00" if offset.upper() == "Z" else offset
+    stamp = datetime.fromisoformat(canonical + offset)
+    fraction = fraction or ""
+    return (stamp, fraction[1:].rstrip("0")), canonical + fraction + offset
 
 
-def hash_password(password):
-    salt = secrets.token_bytes(16)
-    digest = hashlib.scrypt(password.encode("utf-8", "surrogatepass"), salt=salt, n=16384, r=8, p=1)
+class Clock:
+    def __init__(self):
+        self.fixed = None
+
+    def now(self):
+        return self.fixed or datetime.now(UTC).isoformat()
+
+    def advance(self, timestamp):
+        target, display = instant(timestamp)
+        current, _ = instant(self.now())
+        if target < current:
+            raise ValueError("Clock cannot move backwards.")
+        self.fixed = display
+
+
+def hash_password(password, salt=None):
+    salt = salt if salt is not None else token_bytes(16)
+    digest = scrypt(password.encode("utf-8", "surrogatepass"), salt=salt, n=2**14, r=8, p=1, dklen=32)
     return f"{salt.hex()}:{digest.hex()}"
 
 
-def password_matches(password, encoded):
-    salt, expected = encoded.split(":")
-    digest = hashlib.scrypt(
-        password.encode("utf-8", "surrogatepass"), salt=bytes.fromhex(salt), n=16384, r=8, p=1,
-    )
-    return hmac.compare_digest(digest, bytes.fromhex(expected))
+def verify_password(password, stored):
+    salt = bytes.fromhex(stored.split(":")[0])
+    return compare_digest(hash_password(password, salt), stored)
 
 
-@dataclass
-class User:
-    id: str
+class SnapshotModel(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", revalidate_instances="never")
+
+
+class User(SnapshotModel):
+    id: IDENTIFIER
     email: str
-    display_name: str
     password_hash: str
+    display_name: str
+
+    @model_validator(mode="after")
+    def credentials_are_valid(self):
+        if not EMAIL.fullmatch(self.email) or not PASSWORD_HASH.fullmatch(self.password_hash):
+            raise ValueError("Invalid stored user credentials.")
+        if not 1 <= len(self.display_name) <= 100:
+            raise ValueError("Invalid stored display name.")
+        return self
 
 
-@dataclass
-class Build:
-    started_at: str
-    spent_units: int = 0
+class Citation(SnapshotModel):
+    url: Annotated[str, StringConstraints(min_length=1)]
+    excerpt: Annotated[str, StringConstraints(min_length=1, max_length=500)]
+    provider: Literal["nimble", "tavily", "kernel", "browserbase"]
 
 
-@dataclass
-class Dossier:
-    dossier_id: str
+class Candidate(Citation):
+    value: str | int
+    kind: Literal["own", "filing", "news", "aggregator"] | None
+    published_at: str | None
+    retrieved_at: str
+    selected: bool
+
+    @model_validator(mode="after")
+    def check_dates(self):
+        instant(self.retrieved_at)
+        if self.published_at is not None:
+            instant(self.published_at)
+        return self
+
+
+class ResearchCall(SnapshotModel):
+    operation: Literal["search", "extract", "research"]
+    provider: Literal["nimble", "tavily"]
+    input: str
+    depth: Literal["lite", "fast", "deep"] | None = None
+    status: Literal["pending", "answered", "no_page", "refused", "unanswered", "unavailable", "run_started"]
+    units: Annotated[int, Field(ge=0, le=80)] = 0
+    http_status: int | None = None
+    response: JsonValue = None
+    attempts: list[int | None] = Field(default_factory=list)
+
+
+class DossierField(SnapshotModel):
+    value: str | int | None
+    status: Literal["known", "contested", "unknown"]
+    citations: list[Citation]
+    candidates: list[Candidate] | None = None
+
+    @model_validator(mode="after")
+    def consistent_answer(self):
+        if self.value is None:
+            if self.status != "unknown" or self.citations or self.candidates:
+                raise ValueError("Invalid unknown field.")
+        elif self.status == "unknown" or not self.citations:
+            raise ValueError("Known field requires evidence.")
+        if self.candidates is None and self.status == "contested":
+            raise ValueError("Contested field requires candidates.")
+        if self.candidates is not None and self.value is not None:
+            selected = [item for item in self.candidates if item.selected]
+            distinct = {item.value for item in self.candidates}
+            state = "contested" if len(distinct) > 1 else "known"
+            if len(selected) != 1 or selected[0] != self.candidates[0] or selected[0].value != self.value or state != self.status:
+                raise ValueError("Candidate selection is inconsistent.")
+        return self
+
+
+class BuildRecord(SnapshotModel):
+    time: str
+    outcome: Literal["ready", "failed"]
+    spent_units: Annotated[int, Field(ge=0, le=80)]
+    calls: list[ResearchCall]
+    fields: dict[str, DossierField] | None
+
+    @model_validator(mode="after")
+    def consistent_build(self):
+        instant(self.time)
+        if any(call.status == "pending" for call in self.calls):
+            raise ValueError("A completed build contains a pending call.")
+        if sum(call.units for call in self.calls) != self.spent_units:
+            raise ValueError("Build cost does not match its calls.")
+        if self.outcome == "failed":
+            if self.fields is not None:
+                raise ValueError("Failed build contains fields.")
+            return self
+        if self.fields is None or set(self.fields) != set(FIELDS):
+            raise ValueError("Ready build requires all fields.")
+        for name, field in self.fields.items():
+            if field.value is None:
+                continue
+            expected = int if name in ("founded_year", "funding_total") else str
+            if type(field.value) is not expected:
+                raise ValueError("Invalid field value type.")
+            if name == "headcount_range" and field.value not in COUNTS:
+                raise ValueError("Invalid staff range.")
+            if name == "founded_year" and not 1800 <= field.value <= 2099:
+                raise ValueError("Invalid founding year.")
+            if name == "funding_total" and field.value < 0:
+                raise ValueError("Invalid funding total.")
+        return self
+
+
+class Dossier(SnapshotModel):
+    id: IDENTIFIER
     domain: str
-    state: str = "failed"
-    researched_at: str | None = None
-    spent_units: int = 0
-    fields: dict = field(default_factory=empty_fields)
-    build: Build | None = None
+    builds: list[BuildRecord] = Field(default_factory=list)
 
-    @property
-    def current_spend(self):
-        return self.spent_units + (self.build.spent_units if self.build is not None else 0)
+    def summary(self, active=None):
+        state = "building" if active else self.builds[-1].outcome if self.builds else "failed"
+        return {"dossier_id": self.id, "domain": self.domain, "state": state}
 
-    def view(self, *, settled=False):
-        build = None if settled else self.build
-        return {
-            "dossier_id": self.dossier_id,
-            "domain": self.domain,
-            "state": "building" if build is not None else self.state,
-            "researched_at": self.researched_at,
-            "spent_units": self.spent_units if settled else self.current_spend,
-            "fields": self.fields,
-        }
-
-    def build_response(self):
-        return {
-            "dossier_id": self.dossier_id,
-            "domain": self.domain,
-            "state": "building" if self.build is not None else self.state,
-        }
+    def current(self, active=None, *, detail):
+        ready = next((build for build in reversed(self.builds) if build.outcome == "ready"), None)
+        response = self.summary(active)
+        response["researched_at"] = ready.time if ready else None
+        response["spent_units"] = sum(build.spent_units for build in self.builds) + (active.spent if active else 0)
+        if detail:
+            response["fields"] = (
+                {name: field.model_dump() for name, field in ready.fields.items()}
+                if ready else unknown_fields()
+            )
+        else:
+            response["legal_name"] = ready.fields["legal_name"].value if ready else None
+        return response
 
 
-@dataclass
-class State:
-    users: dict[str, User] = field(default_factory=dict)
-    tokens: dict[str, str] = field(default_factory=dict)
-    dossiers: dict[str, Dossier] = field(default_factory=dict)
-    replays: dict[tuple[str, str, str], tuple[dict, dict]] = field(default_factory=dict)
+class WriteResponse(SnapshotModel):
+    dossier_id: IDENTIFIER
+    domain: str
+    state: Literal["building", "ready", "failed"]
 
-    def export(self):
-        return {
-            "track": "dossier",
-            "format_version": 1,
-            "state": {
-                "stage": 2,
-                "users": [vars(user).copy() for user in self.users.values()],
-                "tokens": self.tokens.copy(),
-                "dossiers": [dossier.view(settled=True) for dossier in self.dossiers.values()],
-                "replays": [
-                    {"user_id": user_id, "path": path, "key": key, "body": body,
-                     "response": response}
-                    for (user_id, path, key), (body, response) in self.replays.items()
-                ],
-            },
-        }
+
+class Replay(SnapshotModel):
+    body: dict[str, str]
+    response: WriteResponse
+
+
+class Snapshot(SnapshotModel):
+    users: dict[str, User]
+    tokens: dict[str, IDENTIFIER]
+    dossiers: dict[str, Dossier]
+    replays: dict[str, dict[str, dict[str, Replay]]]
 
     @classmethod
-    def from_export(cls, payload):
-        if payload.get("track") != "dossier" or type(payload.get("format_version")) is not int:
-            raise ValueError("Expected a Dossier v1 snapshot.")
-        if payload["format_version"] != 1:
-            raise ValueError("Expected a Dossier v1 snapshot.")
-        data = payload.get("state")
-        require(isinstance(data, dict))
-        stage = data.get("stage", 1)
-        require(type(stage) is int and stage in (1, 2))
-        require(all(isinstance(data.get(key), list) for key in ("users", "dossiers", "replays")))
-        require(isinstance(data.get("tokens"), dict))
+    def empty(cls, users=None):
+        return cls(users=users or {}, tokens={}, dossiers={}, replays={})
 
-        state = cls()
-        user_ids = set()
-        for item in data["users"]:
-            require(isinstance(item, dict))
-            user_id, email = item.get("id"), item.get("email")
-            name, password_hash = item.get("display_name"), item.get("password_hash")
-            require(valid_id(user_id) and user_id not in user_ids)
-            require(isinstance(email, str) and EMAIL.fullmatch(email) and email not in state.users)
-            require(isinstance(name, str) and isinstance(password_hash, str))
-            require(PASSWORD_HASH.fullmatch(password_hash))
-            state.users[email] = User(user_id, email, name, password_hash)
-            user_ids.add(user_id)
-
-        for token, user_id in data["tokens"].items():
-            require(valid_id(token) and isinstance(user_id, str) and user_id in user_ids)
-            state.tokens[token] = user_id
-
-        dossier_ids = set()
-        for item in data["dossiers"]:
-            dossier = dossier_from_export(item, stage)
-            require(dossier.domain not in state.dossiers and dossier.dossier_id not in dossier_ids)
-            state.dossiers[dossier.domain] = dossier
-            dossier_ids.add(dossier.dossier_id)
-
-        for item in data["replays"]:
-            require(isinstance(item, dict))
-            user_id, path, key = item.get("user_id"), item.get("path"), item.get("key")
-            body, response = item.get("body"), item.get("response")
-            require(isinstance(user_id, str) and user_id in user_ids)
-            require(isinstance(path, str) and path.startswith("/"))
-            require(isinstance(key, str) and 1 <= len(key) <= 255)
-            require(isinstance(body, dict) and (not body or isinstance(body.get("domain"), str)))
-            require(set(body) <= {"domain"})
-            require(isinstance(response, dict))
-            domain = response.get("domain")
-            require(isinstance(domain, str) and domain in state.dossiers)
-            require(response.get("dossier_id") == state.dossiers[domain].dossier_id)
-            require(response.get("state") in ("ready", "failed", "building"))
-            scope = user_id, path, key
-            require(scope not in state.replays)
-            state.replays[scope] = (body, response)
-        return state
+    @model_validator(mode="after")
+    def check_references(self):
+        user_ids = {user.id for user in self.users.values()}
+        if len(user_ids) != len(self.users) or any(email != user.email for email, user in self.users.items()):
+            raise ValueError("Invalid user index.")
+        if any(not TOKEN.fullmatch(token) or user_id not in user_ids for token, user_id in self.tokens.items()):
+            raise ValueError("Invalid session reference.")
+        if len({dossier.id for dossier in self.dossiers.values()}) != len(self.dossiers):
+            raise ValueError("Duplicate dossier identifier.")
+        if any(domain != dossier.domain or not valid_hostname(domain) for domain, dossier in self.dossiers.items()):
+            raise ValueError("Invalid dossier index.")
+        for user_id, paths in self.replays.items():
+            if user_id not in user_ids:
+                raise ValueError("Invalid replay owner.")
+            for path, replays in paths.items():
+                if path != "/dossiers" and not (path.startswith("/dossiers/") and path.endswith("/refresh")):
+                    raise ValueError("Invalid replay path.")
+                for key, replay in replays.items():
+                    dossier = self.dossiers.get(replay.response.domain)
+                    if not 1 <= len(key) <= 255 or not dossier or replay.response.dossier_id != dossier.id:
+                        raise ValueError("Invalid replay reference.")
+                    if path == "/dossiers":
+                        if set(replay.body) != {"domain"} or normalized_domain(replay.body["domain"]) != dossier.domain:
+                            raise ValueError("Invalid create replay body.")
+                    elif replay.body or replay.response.state != "building":
+                        raise ValueError("Invalid refresh replay.")
+        return self
 
 
-def require(condition):
-    if not condition:
-        raise ValueError("Invalid state snapshot.")
+class Export(SnapshotModel):
+    model_config = ConfigDict(extra="ignore")
 
-
-def valid_id(value):
-    return isinstance(value, str) and 1 <= len(value) <= 64
-
-
-def dossier_from_export(item, stage):
-    require(isinstance(item, dict))
-    dossier_id, domain = item.get("dossier_id"), item.get("domain")
-    state, researched_at = item.get("state"), item.get("researched_at")
-    spent_units, fields = item.get("spent_units"), item.get("fields")
-    require(valid_id(dossier_id) and isinstance(domain, str))
-    validate_hostname(domain)
-    require(isinstance(state, str) and state in RESULT_STATES)
-    require("researched_at" in item and (researched_at is None or isinstance(researched_at, str)))
-    if researched_at is not None:
-        Instant.parse(researched_at)
-    require(state != "ready" or researched_at is not None)
-    require(type(spent_units) is int and spent_units >= 0)
-    require(isinstance(fields, dict) and set(fields) == set(FIELD_NAMES))
-    for name, record in fields.items():
-        if stage == 1:
-            validate_legacy_field(name, record)
-        else:
-            validate_field(domain, name, record, researched_at)
-        require(researched_at is not None or record["value"] is None)
-    if stage == 1:
-        fields = upgrade_legacy_fields(fields, researched_at, domain)
-    return Dossier(dossier_id, domain, state, researched_at, spent_units, fields)
-
-
-def validate_legacy_field(name, record):
-    require(isinstance(record, dict) and {"status", "value", "citations"} <= set(record))
-    require("candidates" not in record)
-    status, value, citations = record["status"], record["value"], record["citations"]
-    require(isinstance(citations, list))
-    if value is None:
-        require(status == "unknown" and not citations)
-        return
-
-    require(status == "known" and citations)
-    validate_value(name, value)
-    for citation in citations:
-        validate_citation(citation, ("nimble", "tavily"))
-
-
-def validate_value(name, value):
-    if name == "founded_year":
-        require(type(value) is int and 1800 <= value <= 2099)
-    elif name == "funding_total":
-        require(type(value) is int and value >= 0)
-    else:
-        require(isinstance(value, str) and value and value == value.strip())
-        require(name != "headcount_range" or value in HEADCOUNT_RANGES)
-
-
-def validate_citation(citation, providers):
-    require(isinstance(citation, dict) and citation.get("provider") in providers)
-    url, excerpt = citation.get("url"), citation.get("excerpt")
-    require(isinstance(url, str) and url and isinstance(excerpt, str) and 1 <= len(excerpt) <= 500)
-
-
-def validate_field(domain, name, record, researched_at):
-    require(isinstance(record, dict) and {"status", "value", "citations", "candidates"} <= set(record))
-    if record["value"] is not None:
-        validate_value(name, record["value"])
-    candidates = record["candidates"]
-    require(isinstance(candidates, list))
-    pairs = set()
-    for candidate in candidates:
-        validate_citation(candidate, ("nimble", "tavily", "kernel", "browserbase"))
-        require({"value", "kind", "published_at", "retrieved_at", "selected"} <= set(candidate))
-        value = candidate["value"]
-        validate_value(name, value)
-        require(supported_value(domain, name, candidate["excerpt"]) == value)
-        require(candidate["kind"] in (None, "own", "filing", "news", "aggregator"))
-        published_at = candidate["published_at"]
-        require(published_at is None or isinstance(published_at, str))
-        if published_at is not None:
-            Instant.parse(published_at)
-        retrieved_at = candidate["retrieved_at"]
-        require(isinstance(retrieved_at, str) and researched_at is not None)
-        require(Instant.parse(retrieved_at) == Instant.parse(researched_at))
-        require(type(candidate["selected"]) is bool)
-        pair = candidate["url"], value
-        require(pair not in pairs)
-        pairs.add(pair)
-
-    require(select_fields({name: candidates})[name] == record)
+    track: Literal["dossier"]
+    format_version: Literal[1]
+    state: Snapshot

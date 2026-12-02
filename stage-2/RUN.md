@@ -1,18 +1,28 @@
 # Run Dossier Stage 2
 
-From the `stage-2` directory, build and start the service with Docker.
+Run the following commands from this directory to build and start the service in one container.
 
 ```sh
-docker build -t dossier-stage-2 . && docker run --rm \
-  -p 8080:8080 -e PORT=8080 \
-  -e NIMBLE_API_KEY -e NIMBLE_BASE_URL \
-  dossier-stage-2
+docker build -t dossier-stage-2 . && \
+docker run --rm --name dossier-stage-2 --cpus=2 --memory=3g \
+  -e PORT=8080 -e NIMBLE_API_KEY -e NIMBLE_BASE_URL \
+  -p 127.0.0.1:8080:8080 dossier-stage-2
 ```
 
-The service listens on `0.0.0.0` and uses `8080` when `PORT` is unset. Verify it is ready with `curl -fsS http://localhost:8080/health`.
+Check the published port from another terminal.
 
-Open `http://localhost:8080/` to sign up, research a company, and read its sources. The dossier route also serves JSON to authenticated API clients. The browser interface and all of its assets are included in the image.
+```sh
+curl --fail http://127.0.0.1:8080/health
+```
 
-For research, supply `NIMBLE_API_KEY` in the shell that runs Docker. For a mock provider, also supply `NIMBLE_BASE_URL` with a URL reachable from the container. Leave `NIMBLE_BASE_URL` unset for the live Nimble endpoint. The service stores state in memory for the life of the container.
+The health response is `{"status":"ok"}`. To research companies, provide `NIMBLE_API_KEY` in the
+launch environment. Set `NIMBLE_BASE_URL` there to select a local Nimble endpoint. With a key and
+no override, WebRouter uses Nimble's default endpoint. Health and account operations work without
+a key.
 
-Stage 1 state exports can be imported through the existing control endpoint. The upgrade preserves accounts, bearer sessions, dossiers and prior write responses. It reconstructs candidates from the excerpts included in the export. Stage 1 exports contain selected values and their citations, so other previously served pages and conflicting values absent from the export cannot be recovered until a new build gathers them.
+Open `http://127.0.0.1:8080/` in a browser to sign up and research a domain.
+The browser uses assets served from the container. It uses the same dossier API as other clients.
+
+The service keeps state in one process. Use the test export endpoint before stopping the container
+if you need to move state into another instance. Export files contain session tokens and password
+hashes and should be kept private.
